@@ -309,20 +309,24 @@ impl CdpBackend {
         Ok(backend)
     }
 
-    /// Ask the browser at a loopback browser endpoint for its own process ID.
-    /// Read-only: an answer proves a live browser there and names the process.
-    pub fn browser_process_id(browser_endpoint: &str) -> Result<u32> {
+    /// Ask the browser at a loopback browser endpoint for its own process ID
+    /// and command line. Read-only: an answer proves a live browser there.
+    pub fn browser_process(browser_endpoint: &str) -> Result<(u32, String)> {
         let mut backend = Self::connect_browser_socket(browser_endpoint)?;
-        let info = backend.call_scoped(None, "SystemInfo.getProcessInfo", json!({}))?;
-        info["processInfo"]
+        let processes = backend.call_scoped(None, "SystemInfo.getProcessInfo", json!({}))?;
+        let process_id = processes["processInfo"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|process| process["type"] == "browser")
             .and_then(|process| process["id"].as_u64())
             .filter(|id| (1..=i32::MAX as u64).contains(id))
-            .map(|id| id as u32)
-            .context("CDP SystemInfo.getProcessInfo named no browser process")
+            .context("CDP SystemInfo.getProcessInfo named no browser process")?;
+        let info = backend.call_scoped(None, "SystemInfo.getInfo", json!({}))?;
+        let command_line = info["commandLine"]
+            .as_str()
+            .context("CDP SystemInfo.getInfo returned no command line")?;
+        Ok((process_id as u32, command_line.to_owned()))
     }
 
     /// Send one `Browser.close`. A browser may exit before it replies, so only

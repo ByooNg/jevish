@@ -56,7 +56,7 @@ enum BrowserCommand {
             conflicts_with_all = ["endpoint", "profile_dir"]
         )]
         endpoint_file: Option<PathBuf>,
-        /// Browser to run on --profile-dir, such as a Chrome for Testing binary.
+        /// Browser to run on --profile-dir, such as an installed Google Chrome binary.
         #[arg(long, requires_all = ["browser_on_exit", "os_keychain"])]
         browser_executable: Option<PathBuf>,
         /// Private directory holding the managed browser's persistent profile.
@@ -66,8 +66,9 @@ enum BrowserCommand {
         /// Whether the managed browser keeps running after this server exits.
         #[arg(long, value_enum, requires = "profile_dir")]
         browser_on_exit: Option<jevish::managed_browser::BrowserExit>,
-        /// Whether the managed browser encrypts its stored cookies with a key
-        /// from the operating system's keychain, which can prompt, or bypasses it.
+        /// Where the managed browser's key for stored cookies comes from. `use`
+        /// is the operating system's keychain; `bypass` is only for throwaway
+        /// test profiles.
         #[arg(long, value_enum, requires = "profile_dir")]
         os_keychain: Option<jevish::managed_browser::OsKeychain>,
         /// Start the managed browser without a window.

@@ -6,16 +6,16 @@ Sign-ins do not move over from another profile. Sign in once in the dedicated br
 
 ## Start
 
-Use a Chrome for Testing build, or another Chromium-based browser you keep for automation. Jevish does not download a browser.
+Use a browser signed by its vendor, such as the Google Chrome you already have installed. A second instance started on its own `--profile-dir` shares nothing with your everyday Chrome but the program file: it has its own window, cookies and sign-ins. Jevish does not download a browser.
 
 ```sh
 RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$RUNTIME_DIR"
 jevish browser serve \
-  --browser-executable "$HOME/.local/opt/chrome-for-testing/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" \
+  --browser-executable "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
   --profile-dir "$HOME/.local/state/jevish/browser-profile" \
   --browser-on-exit keep \
-  --os-keychain bypass \
+  --os-keychain use \
   --socket "$RUNTIME_DIR/browser.sock" \
   --max-tabs 3 \
   --on-exit close
@@ -54,17 +54,19 @@ flowchart TD
 
 | Flag | Effect |
 | --- | --- |
-| `--browser-executable PATH` | The browser to run. Required; there is no default and no search |
-| `--profile-dir DIR` | The persistent profile. Created with mode 0700 when absent. An existing directory must be owned by you with no group or other access. Directories inside Chrome's or Chromium's default profile locations are refused |
+| `--browser-executable PATH` | The browser to run. Required; there is no default and no `PATH` search |
+| `--profile-dir DIR` | The persistent profile. Created with mode 0700 when absent. An existing directory must be owned by you with no group or other access, and must be empty or one that Jevish created. Directories inside Chrome's or Chromium's default profile locations are refused |
 | `--browser-on-exit keep` | The browser keeps running after the server exits. The next server on the profile attaches to it |
 | `--browser-on-exit quit` | The server sends one `Browser.close` and waits for the browser process to exit, which lets the browser write its cookies and storage to disk |
-| `--os-keychain bypass` | The browser encrypts stored cookies and saved passwords with a key built into the browser and never touches the operating system's keychain. Nothing prompts. The 0700 profile directory is then the only protection for those secrets |
-| `--os-keychain use` | The browser takes that key from the operating system's keychain. Its first network request waits for keychain access, which can show a system prompt. macOS asks whenever the keychain item was created by a different browser build, and Chrome for Testing builds are signed ad hoc, so each new build counts as different |
+| `--os-keychain use` | The browser encrypts stored cookies and saved passwords with a key from the operating system's keychain. Use this for any profile you sign in to |
+| `--os-keychain bypass` | The browser uses a fixed key built into every copy of the browser and never touches the keychain. Stored cookies are then readable by anything that can read the profile directory. Only for throwaway profiles holding generated test data; never sign in to one |
 | `--headless` | Start the browser without a window. Leave it off when you need to sign in by hand |
 
 `--browser-on-exit` has no default, because either answer can surprise: `keep` leaves a process running, and `quit` closes a window you may be using.
 
-`--os-keychain` has no default either. With `use`, a browser started where nobody can answer a keychain prompt (a background agent, an SSH session) loads no page: `open` returns `navigation_indeterminate` and the next snapshot fails with `OBSERVATION_FAILED`. With `bypass`, anyone who can read the profile directory can read its cookies. Choose `bypass` for unattended runs and keep the directory private.
+`--os-keychain` has no default either, so that weakening the protection of stored sessions is never an accident.
+
+With `use`, the browser's first network request waits for keychain access. macOS grants it silently to a vendor-signed browser whose keychain item it already trusts. It asks instead when the browser is signed ad hoc, as Chrome for Testing builds are: each build counts as a different program. Until someone answers, no page loads: `open` returns `navigation_indeterminate` and the next snapshot fails with `OBSERVATION_FAILED`. Answer the system prompt yourself, or use a vendor-signed browser. Do not switch a signed-in profile to `bypass` to get past it.
 
 A profile keeps the choice it was created with. A browser started with the other choice could not decrypt the stored cookies and would discard them, so the server refuses with `PROFILE_KEYCHAIN_MISMATCH`. To change the choice, use a new profile directory and sign in again.
 
@@ -88,7 +90,8 @@ The debugging port is reachable by any process on the same machine, as with ever
 | --- | --- |
 | The executable is missing or not executable | `BROWSER_EXECUTABLE_UNAVAILABLE`; nothing is created |
 | The profile directory is group- or world-accessible, or not yours | `PRIVATE_PROFILE_DIRECTORY`; no browser starts |
-| The profile directory is inside a default Chrome or Chromium location | `PROFILE_NOT_DEDICATED`; no browser starts |
+| The profile directory is inside a default Chrome or Chromium location, or holds files Jevish did not create | `PROFILE_NOT_DEDICATED`; no browser starts and nothing is written |
+| The profile's recorded endpoint is answered by a browser running on a different profile | That browser is ignored: no tab is created in it and it is never asked to close. The server starts its own browser |
 | `--os-keychain` differs from the value the profile was created with | `PROFILE_KEYCHAIN_MISMATCH`; no browser starts |
 | Another Jevish server is serving the profile | `PROFILE_BUSY`; the running server and its browser are untouched |
 | The browser exits before it exposes its endpoint, for example because a browser without debugging already uses the profile | `BROWSER_START_FAILED`; the start is not repeated |
@@ -106,7 +109,7 @@ Tab handles belong to one server run. After a restart, create new tabs; a handle
 `tests/managed_browser_live.py` drives the public CLI against a real browser on a temporary profile with generated local pages:
 
 ```sh
-python3 tests/managed_browser_live.py target/debug/jevish "/path/to/Google Chrome for Testing"
+python3 tests/managed_browser_live.py target/debug/jevish "/path/to/browser" use
 ```
 
-It checks launch, two owned tabs filled and clicked in parallel, a cookie and `localStorage` value across a browser restart, attach without relaunch, the failure rows above, and that no other browser process started or stopped. It needs a real browser, so CI does not run it.
+It checks launch, two owned tabs filled and clicked in parallel, a cookie and `localStorage` value across a browser restart, attach without relaunch, and that no other browser process started or stopped. Of the failures above it covers a busy profile, a missing executable, a changed keychain choice, and a browser that exits under the server; `cargo test` covers the profile refusals and a browser that exits at start. The two 30-second timeouts have no automated check. It needs a real browser, so CI does not run it.

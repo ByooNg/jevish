@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Live check of `jevish browser serve --profile-dir` against a real browser.
 
-Usage: tests/managed_browser_live.py JEVISH_BINARY BROWSER_EXECUTABLE [--headed]
+Usage: tests/managed_browser_live.py JEVISH_BINARY BROWSER_EXECUTABLE use|bypass [--headed]
+
+The third argument is the --os-keychain choice the profile is created with.
+With `use`, the browser needs keychain access before it loads a page; when
+the system asks and nobody answers, the navigation rows fail.
 
 Runs the public CLI only. It starts a browser on a new temporary profile,
 serves generated pages from a loopback HTTP server, and removes the profile
@@ -72,8 +76,8 @@ class Check:
 
 
 class Live:
-    def __init__(self, jevish, browser, headed):
-        self.jevish, self.browser, self.headed = jevish, browser, headed
+    def __init__(self, jevish, browser, keychain, headed):
+        self.jevish, self.browser, self.keychain, self.headed = jevish, browser, keychain, headed
         self.root = tempfile.mkdtemp(prefix="jevish-live.")
         os.chmod(self.root, 0o700)
         self.profile = os.path.join(self.root, "profile")
@@ -83,7 +87,7 @@ class Live:
     def cli(self, *args, stdin=None):
         return subprocess.run([self.jevish, *args], input=stdin, capture_output=True, text=True, timeout=240)
 
-    def serve(self, browser_on_exit, executable=None, profile=None, os_keychain="bypass"):
+    def serve(self, browser_on_exit, executable=None, profile=None, os_keychain=None):
         """Start a broker; return (process, socket, ready line or None, stderr)."""
         self.runs += 1
         run = os.path.join(self.root, "run%d" % self.runs)
@@ -91,7 +95,7 @@ class Live:
         socket = os.path.join(run, "browser.sock")
         args = [self.jevish, "browser", "serve", "--browser-executable", executable or self.browser,
                 "--profile-dir", profile or self.profile, "--browser-on-exit", browser_on_exit,
-                "--os-keychain", os_keychain,
+                "--os-keychain", os_keychain or self.keychain,
                 "--socket", socket, "--max-tabs", "3", "--on-exit", "close"]
         if not self.headed:
             args.append("--headless")
@@ -153,14 +157,15 @@ class Live:
 def other_browsers():
     """Browser main processes on this machine. None of this test's are running when it is called."""
     out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
+    names = ("Google Chrome", "Google Chrome for Testing", "Chromium", "chrome", "chromium")
     return sorted(int(line.split(None, 1)[0]) for line in out.splitlines()
-                  if line.strip().endswith(("/Google Chrome", "/Google Chrome for Testing", "/Chromium", "/chrome", "/chromium")))
+                  if os.path.basename(line.split(None, 1)[1].strip()) in names)
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 4 or sys.argv[3] not in ("use", "bypass"):
         sys.exit(__doc__)
-    live = Live(os.path.abspath(sys.argv[1]), sys.argv[2], "--headed" in sys.argv[3:])
+    live = Live(os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3], "--headed" in sys.argv[4:])
     check = Check()
     live.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
     threading.Thread(target=live.server.serve_forever, daemon=True).start()
@@ -168,7 +173,7 @@ def main():
     brokers = []
     try:
         version = subprocess.run([live.browser, "--version"], capture_output=True, text=True).stdout.strip()
-        print("jevish %s | browser %s | profile %s" % (live.cli("--version").stdout.strip(), version, live.profile), flush=True)
+        print("jevish %s | browser %s | os-keychain %s | profile %s" % (live.cli("--version").stdout.strip(), version, live.keychain, live.profile), flush=True)
 
         # 1. First start: launch, private profile, loopback-only endpoint.
         a, sock_a, ready, err = live.serve("quit")
@@ -181,7 +186,8 @@ def main():
         check.row("debugging endpoint listens on loopback only",
                   bool(listen) and all("TCP 127.0.0.1:" in line for line in listen), "; ".join(l.split()[-2] for l in listen))
         command = subprocess.run(["ps", "-o", "command=", "-p", str(pid_a)], capture_output=True, text=True).stdout
-        check.row("keychain bypass reaches the browser", "--use-mock-keychain" in command or "--password-store=basic" in command)
+        bypassed = "--use-mock-keychain" in command or "--password-store=basic" in command
+        check.row("the browser was started with --os-keychain %s" % live.keychain, bypassed == (live.keychain == "bypass"))
         check.row("no sandbox or web-security flag on the browser",
                   not any(flag in command for flag in ("--no-sandbox", "--disable-web-security", "--remote-debugging-address", "--remote-allow-origins")))
 
@@ -281,7 +287,7 @@ def main():
         status, err = live.stop(f, sock_f)
         check.row("final stop quits the browser", status == 0 and not live.browser_pids(), err.strip())
 
-        g, _, ready, err = live.serve("quit", os_keychain="use")
+        g, _, ready, err = live.serve("quit", os_keychain="bypass" if live.keychain == "use" else "use")
         brokers.append(g)
         check.row("the profile's keychain choice cannot change", ready is None and "PROFILE_KEYCHAIN_MISMATCH" in err and not live.browser_pids(), err.strip())
 

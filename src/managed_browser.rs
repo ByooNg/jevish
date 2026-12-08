@@ -11,6 +11,7 @@ use crate::browser::chrome_endpoint;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -25,6 +26,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LOCK_FILE: &str = "jevish-broker.lock";
 const ENDPOINT_FILE: &str = "DevToolsActivePort";
 const KEYCHAIN_FILE: &str = "jevish-keychain";
+/// Follows the profile argument on every launch; `live_browser` matches the pair.
+const DEBUGGING_PORT_ARGUMENT: &str = "--remote-debugging-port=0";
 
 /// Default user-data directories of everyday browsers, relative to the home
 /// directory. A managed profile inside one would automate a personal profile.
@@ -57,8 +60,9 @@ pub enum OsKeychain {
     /// From the operating system's keychain. The browser's first network
     /// request waits for keychain access, which can need a person at the screen.
     Use,
-    /// From a key built into the browser. Never prompts; the profile
-    /// directory's permissions are then the only protection for its secrets.
+    /// From a fixed key built into every copy of the browser. Never prompts;
+    /// the profile directory's permissions are then the only protection for
+    /// its cookies. Only for throwaway profiles holding generated test data.
     Bypass,
 }
 
@@ -91,8 +95,11 @@ impl ManagedBrowser {
     /// Attach to the live browser on this profile, or start one. A start is
     /// attempted once; a browser that exits or stays silent is an error.
     pub fn acquire(launch: Launch) -> Result<Self> {
-        let executable = fs::metadata(&launch.executable).ok();
-        if !executable.is_some_and(|file| file.is_file() && file.mode() & 0o111 != 0) {
+        // A bare name would be checked here as a file but searched on PATH by spawn.
+        let executable =
+            std::path::absolute(&launch.executable).context("invalid --browser-executable")?;
+        let file = fs::metadata(&executable).ok();
+        if !file.is_some_and(|file| file.is_file() && file.mode() & 0o111 != 0) {
             bail!("BROWSER_EXECUTABLE_UNAVAILABLE: --browser-executable is not an executable file")
         }
         let profile = private_profile(&launch.profile)?;
@@ -100,7 +107,7 @@ impl ManagedBrowser {
         bind_keychain(&profile, launch.os_keychain)?;
         let (endpoint, process_id, child) = match live_browser(&profile) {
             Some((endpoint, process_id)) => (endpoint, process_id, None),
-            None => start(&launch, &profile)?,
+            None => start(&executable, &launch, &profile)?,
         };
         Ok(Self {
             endpoint,
@@ -127,8 +134,8 @@ impl ManagedBrowser {
         if self.on_exit == BrowserExit::Keep || self.exited() {
             return Ok(());
         }
-        let requested = CdpBackend::quit_browser(&self.endpoint);
         let deadline = Instant::now() + QUIT_TIMEOUT;
+        let requested = CdpBackend::quit_browser(&self.endpoint);
         while !self.exited() {
             if Instant::now() >= deadline {
                 let request = match requested {
@@ -156,9 +163,14 @@ impl ManagedBrowser {
 }
 
 /// Resolve the profile directory, creating it private when it is absent.
+///
+/// An existing directory is accepted only when it is empty or carries the
+/// record Jevish wrote on its first run. A list of known browser locations
+/// cannot name every browser's default profile, and a personal profile is
+/// already private and owned by its user, so it would pass every other check.
 fn private_profile(requested: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(requested).context("invalid --profile-dir")?;
-    dedicated(&absolute)?;
+    outside_personal_profiles(&absolute)?;
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -167,20 +179,35 @@ fn private_profile(requested: &Path) -> Result<PathBuf> {
     let profile = absolute
         .canonicalize()
         .context("PRIVATE_PROFILE_DIRECTORY: the profile directory is unavailable")?;
-    dedicated(&profile)?;
+    outside_personal_profiles(&profile)?;
+    if profile.to_str().is_none() {
+        // The path is compared with the browser's reported command line as text.
+        bail!("PRIVATE_PROFILE_DIRECTORY: the profile path must be valid UTF-8")
+    }
     let metadata = fs::metadata(&profile)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         bail!("PRIVATE_PROFILE_DIRECTORY: use a directory owned by you with mode 0700")
     }
+    let unmarked = !profile.join(KEYCHAIN_FILE).is_file();
+    if unmarked && fs::read_dir(&profile)?.any(|entry| !is_broker_lock(entry)) {
+        bail!(
+            "PROFILE_NOT_DEDICATED: --profile-dir holds files Jevish did not create; choose a new or empty directory"
+        )
+    }
     Ok(profile)
 }
 
-fn dedicated(profile: &Path) -> Result<()> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Ok(());
-    };
+/// The lock file can precede the record when an earlier run stopped between the two.
+fn is_broker_lock(entry: std::io::Result<fs::DirEntry>) -> bool {
+    entry.is_ok_and(|entry| entry.file_name() == LOCK_FILE)
+}
+
+fn outside_personal_profiles(profile: &Path) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).context(
+        "PROFILE_NOT_DEDICATED: HOME is not set, so default browser profile locations cannot be ruled out",
+    )?;
     let homes = [home.canonicalize().ok(), Some(home)];
     for home in homes.iter().flatten() {
         if PERSONAL_PROFILE_ROOTS
@@ -203,6 +230,7 @@ fn lock_profile(profile: &Path) -> Result<File> {
         .truncate(false)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(profile.join(LOCK_FILE))
         .context("PROFILE_BUSY: the profile lock is unavailable")?;
     // SAFETY: the descriptor is open for the lifetime of `file`.
@@ -213,7 +241,7 @@ fn lock_profile(profile: &Path) -> Result<File> {
 }
 
 /// Record the profile's keychain choice on first use and hold later runs to
-/// it. A browser started with the other choice cannot decrypt the cookies
+/// it. The record also marks the directory as one Jevish created. A browser started with the other choice cannot decrypt the cookies
 /// already in the profile and discards them, which signs every site out.
 fn bind_keychain(profile: &Path, requested: OsKeychain) -> Result<()> {
     let record = profile.join(KEYCHAIN_FILE);
@@ -226,28 +254,47 @@ fn bind_keychain(profile: &Path, requested: OsKeychain) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Publish by rename so an interrupted write cannot leave a partial record.
             let staged = profile.join(format!("{KEYCHAIN_FILE}.new"));
-            fs::write(&staged, requested.name())?;
+            let mut file = File::create(&staged)?;
+            file.write_all(requested.name().as_bytes())?;
+            file.sync_all()?;
             fs::rename(&staged, &record).context("the profile keychain record cannot be written")
         }
         Err(error) => Err(error).context("the profile keychain record cannot be read"),
     }
 }
 
-/// The browser answering on the endpoint this profile last recorded, if any.
-/// The file outlives its browser, so only an answering process counts.
+/// The browser of this profile answering on the endpoint the profile last
+/// recorded, if any.
+///
+/// The record outlives its browser, and a browser accepts a connection on its
+/// port whatever browser the record was written for. So a recorded endpoint can
+/// reach another profile's browser, for instance after the port is reused.
+/// Only a browser that reports this profile as its data directory counts;
+/// adopting any other would automate it and later apply the exit policy to it.
 fn live_browser(profile: &Path) -> Option<(String, u32)> {
     let endpoint = chrome_endpoint(&profile.join(ENDPOINT_FILE)).ok()?;
-    let process_id = CdpBackend::browser_process_id(&endpoint).ok()?;
-    Some((endpoint, process_id))
+    let (process_id, command_line) = CdpBackend::browser_process(&endpoint).ok()?;
+    let own = format!("{} {DEBUGGING_PORT_ARGUMENT}", profile_argument(profile));
+    command_line
+        .contains(&own)
+        .then_some((endpoint, process_id))
 }
 
-fn start(launch: &Launch, profile: &Path) -> Result<(String, u32, Option<Child>)> {
-    let mut command = Command::new(&launch.executable);
+fn profile_argument(profile: &Path) -> String {
+    format!("--user-data-dir={}", profile.display())
+}
+
+fn start(
+    executable: &Path,
+    launch: &Launch,
+    profile: &Path,
+) -> Result<(String, u32, Option<Child>)> {
+    let mut command = Command::new(executable);
     // Port 0 lets the browser pick a free port on its loopback-only default
     // address. Nothing here relaxes the sandbox or any web security check.
     command
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg("--remote-debugging-port=0")
+        .arg(profile_argument(profile))
+        .arg(DEBUGGING_PORT_ARGUMENT)
         .arg("--no-first-run")
         .arg("--no-default-browser-check");
     if launch.os_keychain == OsKeychain::Bypass {

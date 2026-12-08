@@ -71,6 +71,7 @@ struct WireState {
     closes: AtomicUsize,
     browser_quits: AtomicUsize,
     browser_pid_file: Mutex<Option<PathBuf>>,
+    foreign_command_line: Mutex<Option<String>>,
     reject_create: AtomicBool,
     close_after_navigation: AtomicBool,
     withhold_navigation_reply: AtomicBool,
@@ -212,6 +213,19 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                     {"type": "browser", "id": fixture_browser_pid(&state), "cpuTime": 0.0},
                 ]});
             }
+            "SystemInfo.getInfo" => {
+                assert!(request.get("sessionId").is_none());
+                let foreign = state.foreign_command_line.lock().unwrap().clone();
+                let command_line = foreign.unwrap_or_else(|| {
+                    let pid_file = state.browser_pid_file.lock().unwrap().clone().unwrap();
+                    let args = std::fs::read_to_string(pid_file.with_file_name("fixture-args"));
+                    format!(
+                        "/fixture/browser {}",
+                        args.unwrap().lines().collect::<Vec<_>>().join(" ")
+                    )
+                });
+                response["result"] = json!({"commandLine": command_line});
+            }
             "Browser.close" => {
                 assert!(request.get("sessionId").is_none());
                 state.browser_quits.fetch_add(1, Ordering::SeqCst);
@@ -293,10 +307,23 @@ impl Broker {
 
     /// Start a broker on the given browser source, or return its diagnostic.
     fn launch(source: &[&str], capacity: usize, on_exit: &str) -> Result<Self, String> {
+        Self::launch_at_home(None, source, capacity, on_exit)
+    }
+
+    fn launch_at_home(
+        home: Option<&std::path::Path>,
+        source: &[&str],
+        capacity: usize,
+        on_exit: &str,
+    ) -> Result<Self, String> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.path().join("browser.sock");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_jevish"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jevish"));
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        let mut child = command
             .args(["browser", "serve"])
             .args(source)
             .arg("--socket")
@@ -896,6 +923,7 @@ fn shared_browser_unknown_navigation_allows_observation_but_not_action_replay() 
 struct FakeBrowserApp {
     executable: PathBuf,
     profile: PathBuf,
+    home: Option<PathBuf>,
     _dir: tempfile::TempDir,
 }
 
@@ -908,6 +936,14 @@ const KEYCHAIN_BYPASS_FLAG: &str = if cfg!(target_os = "macos") {
 const FAKE_BROWSER_SERVES: &str = r#"echo $$ > "$d/fixture-pid"
 printf '%s\n/devtools/browser/fixture\n' "$port" > "$d/DevToolsActivePort"
 exec sleep 120"#;
+
+/// Like a real browser, keeps running for a moment after it is asked to close.
+const FAKE_BROWSER_EXITS_LATE: &str = r#"echo $$ > "$d/fixture-pid"
+printf '%s\n/devtools/browser/fixture\n' "$port" > "$d/DevToolsActivePort"
+trap 'sleep 0.5; kill $idle; exit 0' TERM
+sleep 120 &
+idle=$!
+wait"#;
 
 impl FakeBrowserApp {
     fn new(chrome: &FakeChrome, behavior: &str) -> Self {
@@ -924,8 +960,22 @@ impl FakeBrowserApp {
         Self {
             executable,
             profile,
+            home: None,
             _dir: dir,
         }
+    }
+
+    /// Create the profile as an earlier run left it: private, marked as
+    /// Jevish's, and recording `endpoint_port` as its browser's endpoint.
+    fn seed_earlier_run(&self, endpoint_port: u16) {
+        std::fs::create_dir(&self.profile).unwrap();
+        std::fs::set_permissions(&self.profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(self.profile.join("jevish-keychain"), "bypass").unwrap();
+        std::fs::write(
+            self.profile.join("DevToolsActivePort"),
+            format!("{endpoint_port}\n/devtools/browser/fixture\n"),
+        )
+        .unwrap();
     }
 
     fn serve(&self, browser_on_exit: &str, on_exit: &str) -> Result<Broker, String> {
@@ -938,7 +988,8 @@ impl FakeBrowserApp {
         browser_on_exit: &str,
         on_exit: &str,
     ) -> Result<Broker, String> {
-        Broker::launch(
+        Broker::launch_at_home(
+            self.home.as_deref(),
             &[
                 "--browser-executable",
                 self.executable.to_str().unwrap(),
@@ -975,6 +1026,9 @@ impl FakeBrowserApp {
 
 impl Drop for FakeBrowserApp {
     fn drop(&mut self) {
+        if !self.running() {
+            return;
+        }
         if let Ok(pid) = std::fs::read_to_string(self.profile.join("fixture-pid")) {
             let _ = Command::new("kill")
                 .arg(pid.trim())
@@ -987,7 +1041,7 @@ impl Drop for FakeBrowserApp {
 #[test]
 fn managed_browser_launches_a_private_dedicated_profile_and_quits_it_on_stop() {
     let chrome = FakeChrome::new();
-    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_EXITS_LATE);
     let mut broker = app.serve("quit", "close").unwrap();
     let profile = app.profile.canonicalize().unwrap();
     assert_eq!(
@@ -1018,7 +1072,7 @@ fn managed_browser_launches_a_private_dedicated_profile_and_quits_it_on_stop() {
 #[test]
 fn managed_browser_kept_on_exit_is_reattached_without_a_second_launch() {
     let chrome = FakeChrome::new();
-    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_EXITS_LATE);
     let mut first = app.serve("keep", "keep").unwrap();
     first.create("worker");
     stop(&mut first);
@@ -1040,7 +1094,7 @@ fn managed_browser_kept_on_exit_is_reattached_without_a_second_launch() {
 fn managed_browser_profile_keeps_the_keychain_choice_it_was_created_with() {
     let chrome = FakeChrome::new();
     let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
-    let mut first = app.serve_with_keychain("use", "keep", "keep").unwrap();
+    let mut first = app.serve_with_keychain("use", "quit", "keep").unwrap();
     let args = std::fs::read_to_string(app.profile.join("fixture-args")).unwrap();
     assert!(
         !args.contains(KEYCHAIN_BYPASS_FLAG),
@@ -1061,8 +1115,6 @@ fn managed_browser_profile_keeps_the_keychain_choice_it_was_created_with() {
         1,
         "a browser that would discard the stored sessions must not start"
     );
-    let mut same = app.serve_with_keychain("use", "quit", "keep").unwrap();
-    stop(&mut same);
 }
 
 #[test]
@@ -1073,17 +1125,42 @@ fn managed_browser_relaunches_when_the_recorded_endpoint_is_dead() {
         .unwrap()
         .local_addr()
         .unwrap();
-    std::fs::create_dir(&app.profile).unwrap();
-    std::fs::set_permissions(&app.profile, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        app.profile.join("DevToolsActivePort"),
-        format!("{}\n/devtools/browser/earlier-run\n", dead.port()),
-    )
-    .unwrap();
+    app.seed_earlier_run(dead.port());
     let mut broker = app.serve("quit", "keep").unwrap();
     assert_eq!(app.launches(), 1);
     broker.create("worker");
     stop(&mut broker);
+}
+
+#[test]
+fn managed_browser_never_adopts_or_quits_a_browser_on_another_profile() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    // Another profile's live browser answers on the endpoint this profile
+    // recorded, as after a reused port or a copied metadata file.
+    let foreign = FakeChrome::new();
+    let mut foreign_process = Command::new("sleep").arg("120").spawn().unwrap();
+    let foreign_dir = tempfile::tempdir().unwrap();
+    let foreign_pid = foreign_dir.path().join("fixture-pid");
+    std::fs::write(&foreign_pid, foreign_process.id().to_string()).unwrap();
+    *foreign.state.browser_pid_file.lock().unwrap() = Some(foreign_pid);
+    *foreign.state.foreign_command_line.lock().unwrap() =
+        Some("/fixture/browser --user-data-dir=/another/profile --remote-debugging-port=0".into());
+    app.seed_earlier_run(foreign.address.port());
+
+    let mut broker = app.serve("quit", "close").unwrap();
+    assert_eq!(app.launches(), 1, "the foreign browser must not be adopted");
+    broker.create("worker");
+    stop(&mut broker);
+    assert_eq!(foreign.state.creates.load(Ordering::SeqCst), 0);
+    assert_eq!(foreign.state.browser_quits.load(Ordering::SeqCst), 0);
+    assert!(
+        foreign_process.try_wait().unwrap().is_none(),
+        "the foreign browser process must keep running"
+    );
+    assert_eq!(chrome.state.browser_quits.load(Ordering::SeqCst), 1);
+    foreign_process.kill().unwrap();
+    foreign_process.wait().unwrap();
 }
 
 #[test]
@@ -1129,18 +1206,32 @@ fn managed_browser_refuses_shared_or_personal_profile_directories() {
         "{diagnostic}"
     );
 
-    let home = std::env::var("HOME").unwrap();
-    let personal = if cfg!(target_os = "macos") {
-        format!("{home}/Library/Application Support/Google/Chrome")
+    let home = tempfile::tempdir().unwrap();
+    let personal = home.path().join(if cfg!(target_os = "macos") {
+        "Library/Application Support/Google/Chrome"
     } else {
-        format!("{home}/.config/google-chrome")
-    };
+        ".config/google-chrome"
+    });
     let mut personal_app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
-    personal_app.profile = PathBuf::from(personal).join("jevish-fixture-never-created");
+    personal_app.home = Some(home.path().to_owned());
+    personal_app.profile = personal.join("fixture-profile");
     let diagnostic = personal_app.serve("quit", "keep").err().unwrap();
     assert!(diagnostic.contains("PROFILE_NOT_DEDICATED"), "{diagnostic}");
     assert!(!personal_app.profile.exists());
-    assert_eq!(app.launches() + personal_app.launches(), 0);
+
+    // Any other browser's profile is private and owned by the same user, so
+    // only its contents tell it apart from a directory Jevish created.
+    let elsewhere = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    std::fs::create_dir(&elsewhere.profile).unwrap();
+    std::fs::set_permissions(&elsewhere.profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(elsewhere.profile.join("Local State"), "{}").unwrap();
+    let diagnostic = elsewhere.serve("quit", "keep").err().unwrap();
+    assert!(diagnostic.contains("PROFILE_NOT_DEDICATED"), "{diagnostic}");
+    assert!(!elsewhere.profile.join("jevish-keychain").exists());
+    assert_eq!(
+        app.launches() + personal_app.launches() + elsewhere.launches(),
+        0
+    );
 }
 
 #[test]
