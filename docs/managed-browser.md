@@ -58,7 +58,7 @@ flowchart TD
 | `--profile-dir DIR` | The persistent profile. Created with mode 0700 when absent. An existing directory must be owned by you with no group or other access, and must be empty or one that Jevish created. Directories inside Chrome's or Chromium's default profile locations are refused |
 | `--browser-on-exit keep` | The browser keeps running after the server exits. The next server on the profile attaches to it |
 | `--browser-on-exit quit` | The server sends one `Browser.close` and waits for the browser process to exit, which lets the browser write its cookies and storage to disk |
-| `--os-keychain use` | The browser encrypts stored cookies and saved passwords with a key from the operating system's keychain. Use this for any profile you sign in to |
+| `--os-keychain use` | The browser encrypts stored cookies and saved passwords with a key from the operating system's keychain. Use this for any profile you sign in to. On Linux with no Secret Service or KWallet running, Chromium falls back on its own to the fixed built-in key |
 | `--os-keychain bypass` | The browser uses a fixed key built into every copy of the browser and never touches the keychain. Stored cookies are then readable by anything that can read the profile directory. Only for throwaway profiles holding generated test data; never sign in to one |
 | `--headless` | Start the browser without a window. Leave it off when you need to sign in by hand |
 

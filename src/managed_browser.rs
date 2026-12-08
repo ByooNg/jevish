@@ -171,6 +171,14 @@ impl ManagedBrowser {
 fn private_profile(requested: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(requested).context("invalid --profile-dir")?;
     outside_personal_profiles(&absolute)?;
+    // A symlinked parent can lead into a personal location; resolve what
+    // already exists before creating anything beneath it.
+    if let Some(existing) = absolute
+        .ancestors()
+        .find_map(|path| path.canonicalize().ok())
+    {
+        outside_personal_profiles(&existing)?;
+    }
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -199,9 +207,17 @@ fn private_profile(requested: &Path) -> Result<PathBuf> {
     Ok(profile)
 }
 
-/// The lock file can precede the record when an earlier run stopped between the two.
+/// The lock file and the staged record can precede the record when an earlier
+/// run stopped between them.
 fn is_broker_lock(entry: std::io::Result<fs::DirEntry>) -> bool {
-    entry.is_ok_and(|entry| entry.file_name() == LOCK_FILE)
+    entry.is_ok_and(|entry| {
+        let name = entry.file_name();
+        name == LOCK_FILE || name.to_str() == Some(&staged_keychain_name())
+    })
+}
+
+fn staged_keychain_name() -> String {
+    format!("{KEYCHAIN_FILE}.new")
 }
 
 fn outside_personal_profiles(profile: &Path) -> Result<()> {
@@ -253,7 +269,7 @@ fn bind_keychain(profile: &Path, requested: OsKeychain) -> Result<()> {
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Publish by rename so an interrupted write cannot leave a partial record.
-            let staged = profile.join(format!("{KEYCHAIN_FILE}.new"));
+            let staged = profile.join(staged_keychain_name());
             let mut file = File::create(&staged)?;
             file.write_all(requested.name().as_bytes())?;
             file.sync_all()?;

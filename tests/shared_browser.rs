@@ -1378,6 +1378,30 @@ fn managed_browser_refuses_shared_or_personal_profile_directories() {
         app.launches() + personal_app.launches() + elsewhere.launches(),
         0
     );
+
+    // A path that only resolves into a personal location writes nothing there.
+    let link = home.path().join("link");
+    std::fs::create_dir_all(&personal).unwrap();
+    std::os::unix::fs::symlink(&personal, &link).unwrap();
+    let mut linked = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    linked.home = Some(home.path().to_owned());
+    linked.profile = link.join("fixture-profile");
+    let diagnostic = linked.serve("quit", "keep").err().unwrap();
+    assert!(diagnostic.contains("PROFILE_NOT_DEDICATED"), "{diagnostic}");
+    assert!(!personal.join("fixture-profile").exists());
+}
+
+#[test]
+fn managed_browser_profile_survives_a_run_that_died_while_recording_its_keychain_choice() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    std::fs::create_dir(&app.profile).unwrap();
+    std::fs::set_permissions(&app.profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(app.profile.join("jevish-broker.lock"), "").unwrap();
+    std::fs::write(app.profile.join("jevish-keychain.new"), "").unwrap();
+    let mut broker = app.serve("quit", "keep").unwrap();
+    stop(&mut broker);
+    assert_eq!(app.launches(), 1);
 }
 
 #[test]

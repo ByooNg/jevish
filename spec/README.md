@@ -88,4 +88,6 @@ Result: `{"status":"ok","generated":3215,"distinct":1094,"queue":0,"depth":15}`,
 
 The model was also run with `Attach` changed to adopt whatever answers on the recorded endpoint. That variant fails `NoForeignAdoption` at depth 3, so the invariant can fail.
 
+Limits: `NoForeignClose` and `OneLaunchPerServe` follow from the guards as written, so they document the rule more than they test it. `Start` and `Release` are single steps. The model leaves out a start that fails or times out, a probe that times out, and a quit that is not confirmed within 30 seconds: in that last case the server reports `BROWSER_QUIT_UNCONFIRMED` and drops the lock while the browser may still be closing.
+
 Premises: `flock` is exclusive and released when the server exits; a browser reports its true command line over CDP; `Release` abstracts the wait for the browser process to exit as one step.
