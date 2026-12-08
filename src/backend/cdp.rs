@@ -700,10 +700,9 @@ impl CdpBackend {
                 {
                     break;
                 }
-                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    return Ok(NavigationCall::Indeterminate);
-                }
-                Err(error) => return Err(error.into()),
+                // Dispatch already succeeded. EOF, reset, or another transport
+                // failure without a receipt cannot establish an action failure.
+                Err(_) => return Ok(NavigationCall::Indeterminate),
             };
             let Message::Text(text) = message else {
                 continue;
@@ -2220,6 +2219,28 @@ mod tests {
             CdpBackend::navigation_after_cleanup(Ok(completed()), Ok(())).unwrap(),
             completed()
         );
+    }
+
+    #[test]
+    fn navigation_tcp_close_without_a_websocket_handshake_is_indeterminate() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_request(socket, "Runtime.callFunctionOn", None);
+        });
+        let mut backend = CdpBackend::connect_browser_socket(&endpoint).unwrap();
+        let outcome = backend
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap();
+        assert_eq!(outcome, NavigationCall::Indeterminate);
+        assert!(backend.pending_scopes.is_empty());
+        assert_eq!(
+            backend.next_id, 2,
+            "transport loss must not replay the action"
+        );
+        server.join().unwrap();
     }
 
     #[test]
