@@ -23,7 +23,7 @@ flowchart LR
   linkStyle default stroke:#67e8f9,stroke-width:3px;
 ```
 
-Each owned tab has its own persistent connection. Operations on different tabs can overlap; operations on the same tab serialize. A fresh snapshot and the existing document/target checks still decide whether a plan can execute. There is no global active-tab selector.
+Each owned tab has its own persistent connection. It emulates page focus so trusted pointer input works before the tab's first activation, without selecting the active tab or bringing the browser window to the front. Operations on different tabs can overlap; operations on the same tab serialize. A fresh snapshot and the existing document/target checks still decide whether a plan can execute. There is no global active-tab selector.
 
 Keep one in-flight operation per owner/tab. Same-tab waiters occupy worker slots too: the pool is bounded, but is not a fair per-tab scheduler. Flooding one tab can delay other requests.
 

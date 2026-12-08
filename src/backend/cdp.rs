@@ -293,7 +293,15 @@ impl CdpBackend {
                     .context("CDP Target.attachToTarget returned no session ID")?
                     .to_owned(),
             );
-            backend.initialize()
+            backend.initialize()?;
+            // Never-activated headed HTTP tabs can acknowledge mouse commands
+            // while dropping pointer down/up. Emulate focus only on this owned
+            // session; foregrounding the tab would race other workers for focus.
+            backend.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            )?;
+            Ok(())
         })();
         if let Err(error) = setup {
             // Creation is never retried. Cleanup is restricted to the one target

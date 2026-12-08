@@ -83,6 +83,8 @@ struct WireState {
     lose_mouse_press_reply: AtomicBool,
     withhold_mouse_release_reply: AtomicBool,
     mouse_presses: AtomicUsize,
+    focus_emulations: AtomicUsize,
+    foreground_activations: AtomicUsize,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
     handshake_gate: Mutex<Option<Arc<SnapshotGate>>>,
     create_reply_gate: Mutex<Option<Arc<SnapshotGate>>>,
@@ -174,6 +176,7 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
     };
     let mut target = String::new();
     let mut revision = "revision-1";
+    let mut focus_emulated = false;
     while let Ok(message) = socket.read() {
         let Message::Text(text) = message else {
             continue;
@@ -207,6 +210,9 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                 assert_eq!(request["params"]["targetId"], target);
                 assert_eq!(request["params"]["flatten"], true);
                 response["result"] = json!({"sessionId": format!("session-{target}")});
+            }
+            "Target.activateTarget" => {
+                state.foreground_activations.fetch_add(1, Ordering::SeqCst);
             }
             "Target.closeTarget" => {
                 assert!(request.get("sessionId").is_none());
@@ -247,6 +253,14 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                     "wrong scope for {method}"
                 );
                 match method {
+                    "Emulation.setFocusEmulationEnabled" => {
+                        assert_eq!(request["params"]["enabled"], true);
+                        focus_emulated = true;
+                        state.focus_emulations.fetch_add(1, Ordering::SeqCst);
+                    }
+                    "Page.bringToFront" => {
+                        state.foreground_activations.fetch_add(1, Ordering::SeqCst);
+                    }
                     "Page.getFrameTree" => {
                         response["result"] = json!({"frameTree": {"frame": {"id": target, "loaderId": revision, "url": "about:blank"}}})
                     }
@@ -295,6 +309,10 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                     "Input.dispatchMouseEvent" => {
                         match request["params"]["type"].as_str().unwrap() {
                             "mousePressed" => {
+                                assert!(
+                                    focus_emulated,
+                                    "owned tabs need local focus before pointer input"
+                                );
                                 state.mouse_presses.fetch_add(1, Ordering::SeqCst);
                                 if state.lose_mouse_press_reply.load(Ordering::SeqCst) {
                                     let _ = socket.close(None);
@@ -839,6 +857,24 @@ fn shared_browser_stop_does_not_wait_for_an_already_dispatched_create_reply() {
             usize::from(policy == "close")
         );
     }
+}
+
+#[test]
+fn shared_browser_tabs_enable_local_focus_without_foreground_activation() {
+    let chrome = FakeChrome::new();
+    let broker = Broker::start(&chrome, 2, "close");
+    let _first = broker.create("first");
+    let _second = broker.create("second");
+    assert_eq!(
+        chrome.state.focus_emulations.load(Ordering::SeqCst),
+        2,
+        "each owned tab must be ready for trusted pointer input"
+    );
+    assert_eq!(
+        chrome.state.foreground_activations.load(Ordering::SeqCst),
+        0,
+        "tab-local focus must not activate a tab or foreground the browser"
+    );
 }
 
 #[test]
