@@ -66,3 +66,28 @@ The one-writer field models a correctly held tab mutex. Immutable owner/connecti
 `ConfirmClosed` requires reliable evidence about the exact owned browser. It cannot mean a timeout, missing target, or an unverified cleanup attempt. The model assumes no process restart, no persistent-registry recovery, and no external reassignment of browser identities. The implementation's random per-run handle epoch is outside this model; this check does not verify rejection of stale handles across restart. Keep-owned can intentionally leave live browsers. Stuttering input rejection means this is a safety check, not a deadlock or liveness proof.
 
 Inspect the checker result and these assumptions before using the model to review an implementation.
+
+# Managed browser design model
+
+`ManagedBrowser.tla` is a finite abstract model of how `browser serve --profile-dir` shares one profile between servers. It does not prove the Rust implementation.
+
+```sh
+npx --yes everystate@0.4.6 -json -workers 2 spec/ManagedBrowser.tla
+```
+
+Two servers contend for one profile. Two browsers exist: `own` runs on the profile, and `foreign` is any other browser that answers on the endpoint the profile recorded. Either browser can exit at any step and leave its record behind. Every initial combination of record, liveness and exit policy is explored.
+
+| Invariant | Contract |
+| --- | --- |
+| `OneBrokerPerProfile`, `LockHeldUntilSettled` | At most one server holds the profile, from before it looks for a browser until its exit policy has settled. |
+| `NoForeignAdoption` | A server never serves tabs from a browser running on another profile. |
+| `NoForeignClose` | No close request reaches such a browser. |
+| `OneLaunchPerServe` | A server starts the browser at most once. |
+
+Result: `{"status":"ok","generated":3215,"distinct":1094,"queue":0,"depth":15}`, exit status 0, queue empty.
+
+The model was also run with `Attach` changed to adopt whatever answers on the recorded endpoint. That variant fails `NoForeignAdoption` at depth 3, so the invariant can fail.
+
+Limits: `NoForeignClose` and `OneLaunchPerServe` follow from the guards as written, so they document the rule more than they test it. `Start` and `Release` are single steps. The model leaves out a start that fails or times out, a probe that times out, and a quit that is not confirmed within 30 seconds: in that last case the server reports `BROWSER_QUIT_UNCONFIRMED` and drops the lock while the browser may still be closing.
+
+Premises: `flock` is exclusive and released when the server exits; a browser reports its true command line over CDP; `Release` abstracts the wait for the browser process to exit as one step.

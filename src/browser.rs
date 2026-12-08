@@ -1,4 +1,5 @@
-//! Persistent, owner-scoped tabs in an existing Chrome browser.
+//! Persistent, owner-scoped tabs in a running Chrome browser, or in one that
+//! Jevish manages on its own profile.
 //!
 //! A private Unix socket connects short-lived process adapters to persistent CDP
 //! sessions. Each tab has its own connection and mutex: operations on different
@@ -6,6 +7,7 @@
 
 use crate::backend::{BrowserBackend, cdp::CdpBackend};
 use crate::contracts::{ActionPlan, AdapterRequest, AdapterResponse, CONTRACT_VERSION};
+use crate::managed_browser::{Launch, ManagedBrowser};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -139,9 +141,7 @@ struct Broker {
 
 impl Broker {
     fn new(endpoint: String, capacity: usize) -> Result<Self> {
-        if !(1..=MAX_TABS).contains(&capacity) {
-            bail!("TAB_LIMIT: max-tabs must be between 1 and {MAX_TABS}")
-        }
+        validate_capacity(capacity)?;
         let url = url::Url::parse(&endpoint).context("invalid browser endpoint")?;
         if !matches!(url.scheme(), "ws" | "wss") {
             bail!("INVALID_ENDPOINT: a browser WebSocket endpoint is required")
@@ -439,6 +439,13 @@ impl Broker {
     }
 }
 
+fn validate_capacity(capacity: usize) -> Result<()> {
+    if !(1..=MAX_TABS).contains(&capacity) {
+        bail!("TAB_LIMIT: max-tabs must be between 1 and {MAX_TABS}")
+    }
+    Ok(())
+}
+
 fn needs_snapshot() -> Failure {
     Failure::new(
         "NEEDS_SNAPSHOT",
@@ -573,10 +580,23 @@ pub fn chrome_endpoint(path: &Path) -> Result<String> {
     Ok(endpoint)
 }
 
+/// Where the broker's tabs live.
+pub enum BrowserSource {
+    /// A browser that is already running and accepts connections at this endpoint.
+    Running { endpoint: String },
+    /// A browser on a dedicated profile that the broker attaches to or starts.
+    Managed(Launch),
+}
+
 /// Run a local broker until an explicit stop request. Policy applies after workers settle.
-pub fn serve(endpoint: String, socket: &Path, max_tabs: usize, on_exit: ExitPolicy) -> Result<()> {
+pub fn serve(
+    source: BrowserSource,
+    socket: &Path,
+    max_tabs: usize,
+    on_exit: ExitPolicy,
+) -> Result<()> {
     private_parent(socket)?;
-    let broker = Arc::new(Broker::new(endpoint, max_tabs)?);
+    validate_capacity(max_tabs)?;
     let listener =
         UnixListener::bind(socket).context("refusing existing or unavailable socket path")?;
     let metadata = fs::symlink_metadata(socket)?;
@@ -586,6 +606,39 @@ pub fn serve(endpoint: String, socket: &Path, max_tabs: usize, on_exit: ExitPoli
         inode: metadata.ino(),
     };
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let (endpoint, managed) = match source {
+        BrowserSource::Running { endpoint } => (endpoint, None),
+        BrowserSource::Managed(launch) => {
+            let browser = ManagedBrowser::acquire(launch)?;
+            (browser.endpoint().to_owned(), Some(browser))
+        }
+    };
+    let ready = match &managed {
+        None => r#"{"kind":"ready"}"#,
+        Some(browser) if browser.launched() => r#"{"kind":"ready","browser":"launched"}"#,
+        Some(_) => r#"{"kind":"ready","browser":"attached"}"#,
+    };
+    let served = serve_requests(endpoint, &listener, socket, max_tabs, on_exit, ready);
+    // The browser outlives every tab connection, so its exit policy runs last,
+    // and also when serving failed: a started browser is never left unaccounted.
+    let released = managed.map_or(Ok(()), ManagedBrowser::release);
+    match (served, released) {
+        (Err(served), Err(released)) => {
+            Err(served.context(format!("browser exit policy also failed: {released:#}")))
+        }
+        (served, released) => served.and(released),
+    }
+}
+
+fn serve_requests(
+    endpoint: String,
+    listener: &UnixListener,
+    socket: &Path,
+    max_tabs: usize,
+    on_exit: ExitPolicy,
+    ready: &str,
+) -> Result<()> {
+    let broker = Arc::new(Broker::new(endpoint, max_tabs)?);
     let (send, receive) = mpsc::sync_channel::<UnixStream>(max_tabs);
     let receive = Arc::new(Mutex::new(receive));
     let mut workers = Vec::new();
@@ -604,7 +657,7 @@ pub fn serve(endpoint: String, socket: &Path, max_tabs: usize, on_exit: ExitPoli
             }
         }));
     }
-    println!("{{\"kind\":\"ready\"}}");
+    println!("{ready}");
     std::io::stdout().flush()?;
     let mut accept_error = None;
     for stream in listener.incoming() {

@@ -293,7 +293,15 @@ impl CdpBackend {
                     .context("CDP Target.attachToTarget returned no session ID")?
                     .to_owned(),
             );
-            backend.initialize()
+            backend.initialize()?;
+            // Never-activated headed HTTP tabs can acknowledge mouse commands
+            // while dropping pointer down/up. Emulate focus only on this owned
+            // session; foregrounding the tab would race other workers for focus.
+            backend.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            )?;
+            Ok(())
         })();
         if let Err(error) = setup {
             // Creation is never retried. Cleanup is restricted to the one target
@@ -307,6 +315,35 @@ impl CdpBackend {
             });
         }
         Ok(backend)
+    }
+
+    /// Ask the browser at a loopback browser endpoint for its own process ID
+    /// and command line. Read-only: an answer proves a live browser there.
+    pub fn browser_process(browser_endpoint: &str) -> Result<(u32, String)> {
+        let mut backend = Self::connect_browser_socket(browser_endpoint)?;
+        let processes = backend.call_scoped(None, "SystemInfo.getProcessInfo", json!({}))?;
+        let process_id = processes["processInfo"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|process| process["type"] == "browser")
+            .and_then(|process| process["id"].as_u64())
+            .filter(|id| (1..=i32::MAX as u64).contains(id))
+            .context("CDP SystemInfo.getProcessInfo named no browser process")?;
+        let info = backend.call_scoped(None, "SystemInfo.getInfo", json!({}))?;
+        let command_line = info["commandLine"]
+            .as_str()
+            .context("CDP SystemInfo.getInfo returned no command line")?;
+        Ok((process_id as u32, command_line.to_owned()))
+    }
+
+    /// Send one `Browser.close`. A browser may exit before it replies, so only
+    /// a failed send is an error; the caller confirms by watching the process.
+    pub fn quit_browser(browser_endpoint: &str) -> Result<()> {
+        let mut backend = Self::connect_browser_socket(browser_endpoint)?;
+        let id = backend.send_raw(None, "Browser.close", json!({}))?;
+        let _ = backend.finish_call(id, None, "Browser.close");
+        Ok(())
     }
 
     /// Attempt one root-scoped close of this backend's explicitly created tab.
@@ -554,6 +591,11 @@ impl CdpBackend {
     }
 
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+        // A closed WebSocket will not be reused; Darwin can reject socket-option
+        // changes after shutdown, masking the already-observed close outcome.
+        if timeout.is_none() && !self.socket.can_read() {
+            return Ok(());
+        }
         let result = match self.socket.get_mut() {
             MaybeTlsStream::Plain(stream) => stream.set_read_timeout(timeout),
             MaybeTlsStream::NativeTls(stream) => stream.get_ref().set_read_timeout(timeout),
@@ -585,8 +627,8 @@ impl CdpBackend {
         let id = self.send_raw(session.as_deref(), method, params)?;
         let result = self.wait_navigation(id, method, &expected.context_id);
         self.pending_scopes.remove(&id);
-        self.set_read_timeout(None)?;
-        match result? {
+        let restored = self.set_read_timeout(None);
+        match Self::navigation_after_cleanup(result, restored)? {
             NavigationCall::Completed {
                 value,
                 navigated: true,
@@ -618,6 +660,20 @@ impl CdpBackend {
         }
     }
 
+    fn navigation_after_cleanup(
+        result: Result<NavigationCall>,
+        restored: Result<()>,
+    ) -> Result<NavigationCall> {
+        // Cleanup cannot turn an unconfirmed dispatch into a definitive failure
+        // or hide the browser's rejection. Only a completed result requires a
+        // reusable read configuration before it can be returned as completed.
+        match result {
+            Err(error) => Err(error),
+            Ok(NavigationCall::Indeterminate) => Ok(NavigationCall::Indeterminate),
+            Ok(completed) => restored.map(|()| completed),
+        }
+    }
+
     fn wait_navigation(
         &mut self,
         id: u64,
@@ -633,18 +689,20 @@ impl CdpBackend {
             if remaining.is_zero() {
                 break;
             }
-            self.set_read_timeout(Some(remaining))?;
+            if self.set_read_timeout(Some(remaining)).is_err() {
+                return Ok(NavigationCall::Indeterminate);
+            }
             let message = match self.socket.read() {
+                Ok(Message::Close(_)) => return Ok(NavigationCall::Indeterminate),
                 Ok(message) => message,
                 Err(tungstenite::Error::Io(error))
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
                     break;
                 }
-                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    return Ok(NavigationCall::Indeterminate);
-                }
-                Err(error) => return Err(error.into()),
+                // Dispatch already succeeded. EOF, reset, or another transport
+                // failure without a receipt cannot establish an action failure.
+                Err(_) => return Ok(NavigationCall::Indeterminate),
             };
             let Message::Text(text) = message else {
                 continue;
@@ -760,27 +818,51 @@ impl CdpBackend {
         Ok(result["result"]["value"].clone())
     }
 
-    fn call_on_navigation_aware(
+    fn pointer_click(
         &mut self,
         object_id: &str,
-        function: &str,
         expected: &DocumentIdentity,
     ) -> Result<NavigationCall> {
-        let outcome = self.call_navigation_aware(
-            "Runtime.callFunctionOn",
-            json!({"objectId": object_id, "functionDeclaration": function, "arguments": [], "returnByValue": true, "awaitPromise": true}),
-            expected,
-        )?;
-        if let NavigationCall::Completed { value, navigated } = outcome {
-            if let Some(exception) = value.get("exceptionDetails") {
-                bail!("browser action failed: {exception}")
-            }
-            return Ok(NavigationCall::Completed {
-                value: value["result"]["value"].clone(),
-                navigated,
-            });
+        let point = self.call_on(object_id, "function(){this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=this.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,visible:r.width>0&&r.height>0}}", vec![])?;
+        let x = point["x"]
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .context("STALE_TARGET: no click coordinate")?;
+        let y = point["y"]
+            .as_f64()
+            .filter(|y| y.is_finite())
+            .context("STALE_TARGET: no click coordinate")?;
+        if point["visible"] != true || !self.pointer_hit(object_id, x, y)? {
+            bail!("STALE_TARGET: another element intercepts the click")
         }
-        Ok(outcome)
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y}),
+        )?;
+        if !self.pointer_hit(object_id, x, y)? {
+            bail!("STALE_TARGET: hover changed the click target")
+        }
+        check_document(&self.frame_document()?, expected)?;
+        // Browser input produces the trusted pointer/down/up sequence that DOM
+        // .click() omits. Never fall back to a second activation after dispatch.
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+        )?;
+        self.call_navigation_aware(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+            expected,
+        )
+    }
+
+    fn pointer_hit(&mut self, object_id: &str, x: f64, y: f64) -> Result<bool> {
+        // Document hit testing retargets shadow descendants to their host.
+        // Check each root outward, including closed roots obtained from the
+        // resolved node, so both inner and outer overlays still reject a click.
+        let hit = self.call_on(object_id, "function(x,y){let node=this;while(node){const root=node.getRootNode();if(typeof root.elementFromPoint!=='function')return false;const hit=root.elementFromPoint(x,y);if(hit!==node&&!node.contains(hit))return false;if(!root.host)return root===document;node=root.host}return false}", vec![json!(x), json!(y)])?;
+        hit.as_bool()
+            .context("STALE_TARGET: hit testing returned no result")
     }
 
     fn fill(&mut self, object: &str, value: &str) -> Result<Value> {
@@ -1135,11 +1217,7 @@ impl BrowserBackend for CdpBackend {
                 let output = match operation {
                     Operation::Click => {
                         navigation_dispatched = true;
-                        match self.call_on_navigation_aware(
-                            &object,
-                            "function(){this.click();return true}",
-                            &plan.document,
-                        )? {
+                        match self.pointer_click(&object, &plan.document)? {
                             NavigationCall::Completed { value, navigated } => {
                                 if navigated {
                                     status = "navigation_completed";
@@ -1285,6 +1363,13 @@ mod tests {
             let request = browser_request(socket, method, Some("owned-session"));
             browser_reply(socket, &request, json!({}));
         }
+        let focus = browser_request(
+            socket,
+            "Emulation.setFocusEmulationEnabled",
+            Some("owned-session"),
+        );
+        assert_eq!(focus["params"], json!({"enabled":true}));
+        browser_reply(socket, &focus, json!({}));
     }
 
     fn browser_frame_document(socket: &mut BrowserSocket, document: &DocumentIdentity) {
@@ -1424,9 +1509,9 @@ mod tests {
         });
         let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         let error = backend
-            .call_on_navigation_aware(
-                "object",
-                "function(){this.click()}",
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({"objectId":"object","functionDeclaration":"function(){throw new Error('rejected')}"}),
                 &doc("https://a.test/", "frame", "loader"),
             )
             .unwrap_err();
@@ -2107,6 +2192,105 @@ mod tests {
         assert_eq!(
             backend.call("Runtime.evaluate", json!({})).unwrap(),
             json!({"active":true})
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_cleanup_preserves_uncertainty_and_original_rejection() {
+        let restored = || Err(anyhow::anyhow!("timeout restoration failed"));
+        assert_eq!(
+            CdpBackend::navigation_after_cleanup(Ok(NavigationCall::Indeterminate), restored())
+                .unwrap(),
+            NavigationCall::Indeterminate
+        );
+        let error = CdpBackend::navigation_after_cleanup(
+            Err(anyhow::anyhow!("CDP rejected the action")),
+            restored(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "CDP rejected the action");
+        let completed = || NavigationCall::Completed {
+            value: json!({}),
+            navigated: false,
+        };
+        assert!(CdpBackend::navigation_after_cleanup(Ok(completed()), restored()).is_err());
+        assert_eq!(
+            CdpBackend::navigation_after_cleanup(Ok(completed()), Ok(())).unwrap(),
+            completed()
+        );
+    }
+
+    #[test]
+    fn navigation_tcp_close_without_a_websocket_handshake_is_indeterminate() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_request(socket, "Runtime.callFunctionOn", None);
+        });
+        let mut backend = CdpBackend::connect_browser_socket(&endpoint).unwrap();
+        let outcome = backend
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap();
+        assert_eq!(outcome, NavigationCall::Indeterminate);
+        assert!(backend.pending_scopes.is_empty());
+        assert_eq!(
+            backend.next_id, 2,
+            "transport loss must not replay the action"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_close_frame_is_terminal_before_peer_tcp_teardown() {
+        let (release, held) = std::sync::mpsc::channel();
+        let (endpoint, server) = browser_server(move |socket| {
+            browser_request(socket, "Runtime.callFunctionOn", None);
+            socket.close(None).unwrap();
+            held.recv_timeout(BROWSER_TEST_IO_TIMEOUT).unwrap();
+        });
+        let mut backend = CdpBackend::connect_browser_socket(&endpoint).unwrap();
+        let outcome = backend
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap();
+        assert_eq!(outcome, NavigationCall::Indeterminate);
+        assert!(backend.pending_scopes.is_empty());
+        assert_eq!(
+            backend.next_id, 2,
+            "the dispatched action must not be replayed"
+        );
+        drop(backend);
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn closed_websocket_cleanup_leaves_transport_timeout_unchanged() {
+        let (endpoint, server) = browser_server(|socket| {
+            socket.close(None).unwrap();
+        });
+        let mut backend = CdpBackend::connect_browser_socket(&endpoint).unwrap();
+        assert!(matches!(backend.socket.read().unwrap(), Message::Close(_)));
+        assert!(!backend.socket.can_read());
+        let before = match backend.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.read_timeout().unwrap(),
+            _ => panic!("test requires a plain socket"),
+        };
+        assert!(before.is_some());
+        backend.set_read_timeout(None).unwrap();
+        let after = match backend.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.read_timeout().unwrap(),
+            _ => panic!("test requires a plain socket"),
+        };
+        assert_eq!(
+            after, before,
+            "cleanup must not reconfigure a closed WebSocket transport"
         );
         server.join().unwrap();
     }
