@@ -309,6 +309,31 @@ impl CdpBackend {
         Ok(backend)
     }
 
+    /// Ask the browser at a loopback browser endpoint for its own process ID.
+    /// Read-only: an answer proves a live browser there and names the process.
+    pub fn browser_process_id(browser_endpoint: &str) -> Result<u32> {
+        let mut backend = Self::connect_browser_socket(browser_endpoint)?;
+        let info = backend.call_scoped(None, "SystemInfo.getProcessInfo", json!({}))?;
+        info["processInfo"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|process| process["type"] == "browser")
+            .and_then(|process| process["id"].as_u64())
+            .filter(|id| (1..=i32::MAX as u64).contains(id))
+            .map(|id| id as u32)
+            .context("CDP SystemInfo.getProcessInfo named no browser process")
+    }
+
+    /// Send one `Browser.close`. A browser may exit before it replies, so only
+    /// a failed send is an error; the caller confirms by watching the process.
+    pub fn quit_browser(browser_endpoint: &str) -> Result<()> {
+        let mut backend = Self::connect_browser_socket(browser_endpoint)?;
+        let id = backend.send_raw(None, "Browser.close", json!({}))?;
+        let _ = backend.finish_call(id, None, "Browser.close");
+        Ok(())
+    }
+
     /// Attempt one root-scoped close of this backend's explicitly created tab.
     /// A failed or unconfirmed close is not safe to replay.
     pub fn close_tab(&mut self) -> Result<()> {

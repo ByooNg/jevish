@@ -2,6 +2,8 @@
 
 The `browser` commands keep worker-owned tabs connected to an existing Chrome profile. They use Chrome's browser WebSocket and explicit flattened target sessions. They do not copy cookies, restart Chrome, choose the active tab, enumerate unrelated tabs, or call a model service.
 
+To run the same broker on a browser that Jevish starts on its own persistent profile, see [A dedicated persistent browser](managed-browser.md).
+
 This broker is available on macOS and Linux. The existing native page-endpoint backend remains available on all supported platforms.
 
 ## Flow

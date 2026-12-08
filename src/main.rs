@@ -40,21 +40,39 @@ enum BackendKind {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum BrowserCommand {
-    /// Keep bounded, owner-scoped tabs connected to an existing Chrome browser.
+    /// Keep bounded, owner-scoped tabs connected to a running Chrome browser,
+    /// or to a browser this command manages on its own persistent profile.
     Serve {
         #[arg(
             long,
-            required_unless_present = "endpoint_file",
-            conflicts_with = "endpoint_file"
+            required_unless_present_any = ["endpoint_file", "profile_dir"],
+            conflicts_with_all = ["endpoint_file", "profile_dir"]
         )]
         endpoint: Option<String>,
         /// Read Chrome's DevToolsActivePort without exposing its endpoint in arguments.
         #[arg(
             long,
-            required_unless_present = "endpoint",
-            conflicts_with = "endpoint"
+            required_unless_present_any = ["endpoint", "profile_dir"],
+            conflicts_with_all = ["endpoint", "profile_dir"]
         )]
         endpoint_file: Option<PathBuf>,
+        /// Browser to run on --profile-dir, such as a Chrome for Testing binary.
+        #[arg(long, requires_all = ["browser_on_exit", "os_keychain"])]
+        browser_executable: Option<PathBuf>,
+        /// Private directory holding the managed browser's persistent profile.
+        /// Attaches to the browser already running on it, or starts one.
+        #[arg(long, requires = "browser_executable")]
+        profile_dir: Option<PathBuf>,
+        /// Whether the managed browser keeps running after this server exits.
+        #[arg(long, value_enum, requires = "profile_dir")]
+        browser_on_exit: Option<jevish::managed_browser::BrowserExit>,
+        /// Whether the managed browser encrypts its stored cookies with a key
+        /// from the operating system's keychain, which can prompt, or bypasses it.
+        #[arg(long, value_enum, requires = "profile_dir")]
+        os_keychain: Option<jevish::managed_browser::OsKeychain>,
+        /// Start the managed browser without a window.
+        #[arg(long, requires = "profile_dir")]
+        headless: bool,
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
@@ -124,7 +142,7 @@ enum BrowserCommand {
 #[derive(Subcommand)]
 enum Command {
     #[cfg(unix)]
-    /// Manage persistent owned tabs in an already-running Chrome profile.
+    /// Manage persistent owned tabs in a running or Jevish-managed Chrome profile.
     Browser {
         #[command(subcommand)]
         command: BrowserCommand,
@@ -603,21 +621,46 @@ fn owned_snapshot(socket: &Path, owner: &str, tab_id: &str) -> Result<RawSnapsho
 
 #[cfg(unix)]
 fn browser_command(command: BrowserCommand) -> Result<()> {
-    use jevish::browser::{self, Request, Response};
+    use jevish::browser::{self, BrowserSource, Request, Response};
     let (socket, request) = match command {
         BrowserCommand::Serve {
             endpoint,
             endpoint_file,
+            browser_executable,
+            profile_dir,
+            browser_on_exit,
+            os_keychain,
+            headless,
             socket,
             max_tabs,
             on_exit,
         } => {
-            let endpoint = match (endpoint, endpoint_file) {
-                (Some(endpoint), None) => endpoint,
-                (None, Some(path)) => browser::chrome_endpoint(&path)?,
-                _ => anyhow::bail!("provide exactly one browser endpoint source"),
+            let source = match (
+                endpoint,
+                endpoint_file,
+                browser_executable,
+                profile_dir,
+                browser_on_exit,
+                os_keychain,
+            ) {
+                (Some(endpoint), None, None, None, None, None) => {
+                    BrowserSource::Running { endpoint }
+                }
+                (None, Some(path), None, None, None, None) => BrowserSource::Running {
+                    endpoint: browser::chrome_endpoint(&path)?,
+                },
+                (None, None, Some(executable), Some(profile), Some(on_exit), Some(os_keychain)) => {
+                    BrowserSource::Managed(jevish::managed_browser::Launch {
+                        executable,
+                        profile,
+                        headless,
+                        os_keychain,
+                        on_exit,
+                    })
+                }
+                _ => anyhow::bail!("provide exactly one browser source"),
             };
-            return browser::serve(endpoint, &socket, max_tabs, on_exit);
+            return browser::serve(source, &socket, max_tabs, on_exit);
         }
         BrowserCommand::Adapter {
             socket,

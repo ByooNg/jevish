@@ -9,6 +9,8 @@ pub mod explore;
 pub mod explore_model;
 pub mod extraction;
 pub mod gate;
+#[cfg(unix)]
+pub mod managed_browser;
 pub mod questions;
 
 pub use contracts::*;

@@ -69,6 +69,8 @@ struct WireState {
     creates: AtomicUsize,
     effects: AtomicUsize,
     closes: AtomicUsize,
+    browser_quits: AtomicUsize,
+    browser_pid_file: Mutex<Option<PathBuf>>,
     reject_create: AtomicBool,
     close_after_navigation: AtomicBool,
     withhold_navigation_reply: AtomicBool,
@@ -127,6 +129,15 @@ impl Drop for FakeChrome {
         let _ = TcpStream::connect(self.address);
         self.accept.take().unwrap().join().unwrap();
     }
+}
+
+fn fixture_browser_pid(state: &WireState) -> u32 {
+    let path = state.browser_pid_file.lock().unwrap().clone().unwrap();
+    std::fs::read_to_string(path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
@@ -193,6 +204,19 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                 assert_eq!(request["params"]["targetId"], target);
                 state.closes.fetch_add(1, Ordering::SeqCst);
                 response["result"] = json!({"success": true});
+            }
+            "SystemInfo.getProcessInfo" => {
+                assert!(request.get("sessionId").is_none());
+                response["result"] = json!({"processInfo": [
+                    {"type": "renderer", "id": 1, "cpuTime": 0.0},
+                    {"type": "browser", "id": fixture_browser_pid(&state), "cpuTime": 0.0},
+                ]});
+            }
+            "Browser.close" => {
+                assert!(request.get("sessionId").is_none());
+                state.browser_quits.fetch_add(1, Ordering::SeqCst);
+                let pid = fixture_browser_pid(&state).to_string();
+                assert!(Command::new("kill").arg(pid).status().unwrap().success());
             }
             _ => {
                 assert_eq!(
@@ -262,17 +286,20 @@ struct Broker {
 
 impl Broker {
     fn start(chrome: &FakeChrome, capacity: usize, on_exit: &str) -> Self {
+        Self::launch(&["--endpoint", &chrome.endpoint()], capacity, on_exit).unwrap_or_else(
+            |diagnostic| panic!("shared browser server did not start: {diagnostic}"),
+        )
+    }
+
+    /// Start a broker on the given browser source, or return its diagnostic.
+    fn launch(source: &[&str], capacity: usize, on_exit: &str) -> Result<Self, String> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.path().join("browser.sock");
         let mut child = Command::new(env!("CARGO_BIN_EXE_jevish"))
-            .args([
-                "browser",
-                "serve",
-                "--endpoint",
-                &chrome.endpoint(),
-                "--socket",
-            ])
+            .args(["browser", "serve"])
+            .args(source)
+            .arg("--socket")
             .arg(&socket)
             .args(["--max-tabs", &capacity.to_string(), "--on-exit", on_exit])
             .stdout(Stdio::piped())
@@ -285,20 +312,19 @@ impl Broker {
             .unwrap();
         if n == 0 {
             let output = child.wait_with_output().unwrap();
-            panic!(
-                "shared browser server did not start: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert!(!output.status.success());
+            assert!(!socket.exists(), "a failed start must not leave its socket");
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
         }
         assert_eq!(
             serde_json::from_str::<Value>(&ready).unwrap()["kind"],
             "ready"
         );
-        Self {
+        Ok(Self {
             child,
             socket,
             _dir: dir,
-        }
+        })
     }
 
     fn command(&self, command: &str, owner: &str, tab: Option<&str>) -> std::process::Output {
@@ -863,4 +889,302 @@ fn shared_browser_unknown_navigation_allows_observation_but_not_action_replay() 
         "a new action can follow fresh observation"
     );
     assert_eq!(chrome.state.effects.load(Ordering::SeqCst), 3);
+}
+
+/// A stand-in browser executable: records how it was launched, then behaves as
+/// `behavior` says. The fake CDP server in this test process plays its endpoint.
+struct FakeBrowserApp {
+    executable: PathBuf,
+    profile: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+const KEYCHAIN_BYPASS_FLAG: &str = if cfg!(target_os = "macos") {
+    "--use-mock-keychain"
+} else {
+    "--password-store=basic"
+};
+
+const FAKE_BROWSER_SERVES: &str = r#"echo $$ > "$d/fixture-pid"
+printf '%s\n/devtools/browser/fixture\n' "$port" > "$d/DevToolsActivePort"
+exec sleep 120"#;
+
+impl FakeBrowserApp {
+    fn new(chrome: &FakeChrome, behavior: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let executable = dir.path().join("fake-browser");
+        let script = format!(
+            "#!/bin/sh\nport={}\nfor a in \"$@\"; do case \"$a\" in --user-data-dir=*) d=\"${{a#--user-data-dir=}}\";; esac; done\nprintf '%s\\n' \"$@\" > \"$d/fixture-args\"\necho launched >> \"$d/fixture-launches\"\n{behavior}\n",
+            chrome.address.port()
+        );
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        *chrome.state.browser_pid_file.lock().unwrap() = Some(profile.join("fixture-pid"));
+        Self {
+            executable,
+            profile,
+            _dir: dir,
+        }
+    }
+
+    fn serve(&self, browser_on_exit: &str, on_exit: &str) -> Result<Broker, String> {
+        self.serve_with_keychain("bypass", browser_on_exit, on_exit)
+    }
+
+    fn serve_with_keychain(
+        &self,
+        os_keychain: &str,
+        browser_on_exit: &str,
+        on_exit: &str,
+    ) -> Result<Broker, String> {
+        Broker::launch(
+            &[
+                "--browser-executable",
+                self.executable.to_str().unwrap(),
+                "--profile-dir",
+                self.profile.to_str().unwrap(),
+                "--browser-on-exit",
+                browser_on_exit,
+                "--os-keychain",
+                os_keychain,
+            ],
+            2,
+            on_exit,
+        )
+    }
+
+    fn launches(&self) -> usize {
+        std::fs::read_to_string(self.profile.join("fixture-launches"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn running(&self) -> bool {
+        let Ok(pid) = std::fs::read_to_string(self.profile.join("fixture-pid")) else {
+            return false;
+        };
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+impl Drop for FakeBrowserApp {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.profile.join("fixture-pid")) {
+            let _ = Command::new("kill")
+                .arg(pid.trim())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[test]
+fn managed_browser_launches_a_private_dedicated_profile_and_quits_it_on_stop() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let mut broker = app.serve("quit", "close").unwrap();
+    let profile = app.profile.canonicalize().unwrap();
+    assert_eq!(
+        std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "a created profile must be private"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("fixture-args")).unwrap(),
+        format!(
+            "--user-data-dir={}\n--remote-debugging-port=0\n--no-first-run\n--no-default-browser-check\n{KEYCHAIN_BYPASS_FLAG}\nabout:blank\n",
+            profile.display()
+        ),
+        "the launch must stay on Chrome's loopback default with no security-disabling flag"
+    );
+    let tab = broker.create("worker");
+    assert_eq!(
+        broker.adapter("worker", &tab, json!({"kind":"snapshot"}))["kind"],
+        "snapshot"
+    );
+    stop(&mut broker);
+    assert_eq!(chrome.state.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(chrome.state.browser_quits.load(Ordering::SeqCst), 1);
+    assert!(!app.running(), "quit must wait for the browser process");
+    assert_eq!(app.launches(), 1);
+}
+
+#[test]
+fn managed_browser_kept_on_exit_is_reattached_without_a_second_launch() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let mut first = app.serve("keep", "keep").unwrap();
+    first.create("worker");
+    stop(&mut first);
+    assert!(app.running(), "keep must leave the browser running");
+    assert_eq!(chrome.state.browser_quits.load(Ordering::SeqCst), 0);
+
+    let mut second = app.serve("quit", "keep").unwrap();
+    assert_eq!(app.launches(), 1, "a live profile browser must be reused");
+    second.create("worker");
+    stop(&mut second);
+    assert_eq!(chrome.state.browser_quits.load(Ordering::SeqCst), 1);
+    assert!(
+        !app.running(),
+        "an attached browser must also be confirmed gone"
+    );
+}
+
+#[test]
+fn managed_browser_profile_keeps_the_keychain_choice_it_was_created_with() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let mut first = app.serve_with_keychain("use", "keep", "keep").unwrap();
+    let args = std::fs::read_to_string(app.profile.join("fixture-args")).unwrap();
+    assert!(
+        !args.contains(KEYCHAIN_BYPASS_FLAG),
+        "the operating system keychain was requested: {args}"
+    );
+    stop(&mut first);
+
+    let diagnostic = app
+        .serve_with_keychain("bypass", "quit", "keep")
+        .err()
+        .unwrap();
+    assert!(
+        diagnostic.contains("PROFILE_KEYCHAIN_MISMATCH"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        app.launches(),
+        1,
+        "a browser that would discard the stored sessions must not start"
+    );
+    let mut same = app.serve_with_keychain("use", "quit", "keep").unwrap();
+    stop(&mut same);
+}
+
+#[test]
+fn managed_browser_relaunches_when_the_recorded_endpoint_is_dead() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    std::fs::create_dir(&app.profile).unwrap();
+    std::fs::set_permissions(&app.profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        app.profile.join("DevToolsActivePort"),
+        format!("{}\n/devtools/browser/earlier-run\n", dead.port()),
+    )
+    .unwrap();
+    let mut broker = app.serve("quit", "keep").unwrap();
+    assert_eq!(app.launches(), 1);
+    broker.create("worker");
+    stop(&mut broker);
+}
+
+#[test]
+fn managed_browser_profile_serves_one_broker_at_a_time() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let mut first = app.serve("quit", "keep").unwrap();
+    let diagnostic = app.serve("quit", "keep").err().unwrap();
+    assert!(diagnostic.contains("PROFILE_BUSY"), "{diagnostic}");
+    assert_eq!(app.launches(), 1);
+    assert_eq!(chrome.state.browser_quits.load(Ordering::SeqCst), 0);
+    first.create("worker");
+    stop(&mut first);
+}
+
+#[test]
+fn managed_browser_start_failures_are_reported_without_a_broker() {
+    let chrome = FakeChrome::new();
+    let exits = FakeBrowserApp::new(&chrome, "exit 21");
+    let diagnostic = exits.serve("quit", "keep").err().unwrap();
+    assert!(diagnostic.contains("BROWSER_START_FAILED"), "{diagnostic}");
+    assert_eq!(exits.launches(), 1, "a failed launch must not be repeated");
+
+    let mut missing = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    missing.executable = missing.profile.with_file_name("absent-browser");
+    let diagnostic = missing.serve("quit", "keep").err().unwrap();
+    assert!(
+        diagnostic.contains("BROWSER_EXECUTABLE_UNAVAILABLE"),
+        "{diagnostic}"
+    );
+    assert!(!missing.profile.exists(), "nothing may be created for it");
+}
+
+#[test]
+fn managed_browser_refuses_shared_or_personal_profile_directories() {
+    let chrome = FakeChrome::new();
+    let app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    std::fs::create_dir(&app.profile).unwrap();
+    std::fs::set_permissions(&app.profile, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let diagnostic = app.serve("quit", "keep").err().unwrap();
+    assert!(
+        diagnostic.contains("PRIVATE_PROFILE_DIRECTORY"),
+        "{diagnostic}"
+    );
+
+    let home = std::env::var("HOME").unwrap();
+    let personal = if cfg!(target_os = "macos") {
+        format!("{home}/Library/Application Support/Google/Chrome")
+    } else {
+        format!("{home}/.config/google-chrome")
+    };
+    let mut personal_app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    personal_app.profile = PathBuf::from(personal).join("jevish-fixture-never-created");
+    let diagnostic = personal_app.serve("quit", "keep").err().unwrap();
+    assert!(diagnostic.contains("PROFILE_NOT_DEDICATED"), "{diagnostic}");
+    assert!(!personal_app.profile.exists());
+    assert_eq!(app.launches() + personal_app.launches(), 0);
+}
+
+#[test]
+fn managed_browser_requires_an_explicit_browser_exit_policy_and_one_source() {
+    let no_policy = cli(&[
+        "browser",
+        "serve",
+        "--browser-executable",
+        "/unused/browser",
+        "--profile-dir",
+        "/unused/profile",
+        "--socket",
+        "/unused/browser.sock",
+        "--max-tabs",
+        "1",
+        "--on-exit",
+        "keep",
+    ]);
+    assert!(!no_policy.status.success());
+    let diagnostic = String::from_utf8(no_policy.stderr).unwrap();
+    assert!(diagnostic.contains("--browser-on-exit"), "{diagnostic}");
+    assert!(diagnostic.contains("--os-keychain"), "{diagnostic}");
+
+    let two_sources = cli(&[
+        "browser",
+        "serve",
+        "--endpoint",
+        "ws://127.0.0.1:1/devtools/browser/fixture",
+        "--browser-executable",
+        "/unused/browser",
+        "--profile-dir",
+        "/unused/profile",
+        "--browser-on-exit",
+        "keep",
+        "--os-keychain",
+        "bypass",
+        "--socket",
+        "/unused/browser.sock",
+        "--max-tabs",
+        "1",
+        "--on-exit",
+        "keep",
+    ]);
+    assert!(!two_sources.status.success());
+    let diagnostic = String::from_utf8(two_sources.stderr).unwrap();
+    assert!(diagnostic.contains("cannot be used with"), "{diagnostic}");
 }
