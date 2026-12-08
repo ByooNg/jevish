@@ -517,12 +517,12 @@ fn cli_prepares_background_evidence_without_clicking_or_navigating_source() {
                 }
                 method => panic!("unexpected action while preparing: {method}"),
             };
+            let mut reply = json!({"id":command["id"],"result":result});
+            if let Some(session) = command.get("sessionId") {
+                reply["sessionId"] = session.clone();
+            }
             socket
-                .send(Message::Text(
-                    json!({"id":command["id"],"result":result})
-                        .to_string()
-                        .into(),
-                ))
+                .send(Message::Text(reply.to_string().into()))
                 .unwrap();
         }
         assert_eq!((created, closed), (2, 2));
