@@ -789,27 +789,43 @@ impl CdpBackend {
         Ok(result["result"]["value"].clone())
     }
 
-    fn call_on_navigation_aware(
+    fn pointer_click(
         &mut self,
         object_id: &str,
-        function: &str,
         expected: &DocumentIdentity,
     ) -> Result<NavigationCall> {
-        let outcome = self.call_navigation_aware(
-            "Runtime.callFunctionOn",
-            json!({"objectId": object_id, "functionDeclaration": function, "arguments": [], "returnByValue": true, "awaitPromise": true}),
-            expected,
-        )?;
-        if let NavigationCall::Completed { value, navigated } = outcome {
-            if let Some(exception) = value.get("exceptionDetails") {
-                bail!("browser action failed: {exception}")
-            }
-            return Ok(NavigationCall::Completed {
-                value: value["result"]["value"].clone(),
-                navigated,
-            });
+        let point = self.call_on(object_id, "function(){this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=this.getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;const hit=document.elementFromPoint(x,y);return {x,y,hit:r.width>0&&r.height>0&&(hit===this||this.contains(hit))}}", vec![])?;
+        let x = point["x"]
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .context("STALE_TARGET: no click coordinate")?;
+        let y = point["y"]
+            .as_f64()
+            .filter(|y| y.is_finite())
+            .context("STALE_TARGET: no click coordinate")?;
+        if point["hit"] != true {
+            bail!("STALE_TARGET: another element intercepts the click")
         }
-        Ok(outcome)
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y}),
+        )?;
+        let hit = self.call_on(object_id, "function(x,y){const hit=document.elementFromPoint(x,y);return hit===this||this.contains(hit)}", vec![json!(x),json!(y)])?;
+        if hit != true {
+            bail!("STALE_TARGET: hover changed the click target")
+        }
+        check_document(&self.frame_document()?, expected)?;
+        // Browser input produces the trusted pointer/down/up sequence that DOM
+        // .click() omits. Never fall back to a second activation after dispatch.
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+        )?;
+        self.call_navigation_aware(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+            expected,
+        )
     }
 
     fn fill(&mut self, object: &str, value: &str) -> Result<Value> {
@@ -1164,11 +1180,7 @@ impl BrowserBackend for CdpBackend {
                 let output = match operation {
                     Operation::Click => {
                         navigation_dispatched = true;
-                        match self.call_on_navigation_aware(
-                            &object,
-                            "function(){this.click();return true}",
-                            &plan.document,
-                        )? {
+                        match self.pointer_click(&object, &plan.document)? {
                             NavigationCall::Completed { value, navigated } => {
                                 if navigated {
                                     status = "navigation_completed";
@@ -1453,9 +1465,9 @@ mod tests {
         });
         let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         let error = backend
-            .call_on_navigation_aware(
-                "object",
-                "function(){this.click()}",
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({"objectId":"object","functionDeclaration":"function(){throw new Error('rejected')}"}),
                 &doc("https://a.test/", "frame", "loader"),
             )
             .unwrap_err();

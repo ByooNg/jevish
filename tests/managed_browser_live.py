@@ -43,6 +43,31 @@ document.getElementById('discard').onclick = () => {
   document.getElementById('result').textContent = 'discarded';
 };
 </script>""" % (TOKEN, TOKEN)
+# A control built like many real ones: it acts on pointer events, and only on
+# input the browser itself produced. A scripted .click() reaches neither.
+POINTER = """<!doctype html><title>Pointer fixture</title><h1>Pointer fixture</h1>
+<button id="confirm">Confirm order</button>
+<div style="position:relative;display:inline-block">
+  <button id="covered">Archive record</button>
+  <div id="veil" style="position:absolute;inset:0"></div>
+</div>
+<p id="result" role="status">nothing yet</p>
+<script>
+const seen = [];
+const note = event => { if (event.isTrusted) seen.push(event.type); };
+const confirm = document.getElementById('confirm');
+for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) confirm.addEventListener(type, note);
+confirm.addEventListener('click', event => {
+  note(event);
+  document.getElementById('result').textContent = 'confirm saw ' + seen.join(',');
+});
+document.getElementById('covered').addEventListener('click', () => {
+  document.getElementById('result').textContent = 'covered button activated';
+});
+document.getElementById('veil').addEventListener('click', () => {
+  document.getElementById('result').textContent = 'veil activated';
+});
+</script>"""
 STATE = """<!doctype html><title>Stored state</title><h1>Stored state</h1>
 <p id="state"></p>
 <script>document.getElementById('state').textContent =
@@ -54,7 +79,7 @@ state_cookies = []
 
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = {"/form": FORM, "/state": STATE}.get(self.path)
+        body = {"/form": FORM, "/state": STATE, "/pointer": POINTER}.get(self.path)
         if self.path == "/state":
             state_cookies.append(self.headers.get("Cookie", ""))
         self.send_response(200 if body else 404)
@@ -219,6 +244,18 @@ def main():
             check.row("%s: page reads back its own values and the untouched control" % owner,
                       "saved name=%s email=%s notes=untouched control" % (name, email) in page and other[0] not in page,
                       page[-160:])
+        live.open(sock_a, "alpha", alpha, "/pointer")
+        covered = live.act(sock_a, "alpha", alpha, "click the Archive record button", "click")
+        after = live.text(sock_a, "alpha", alpha)
+        check.row("a click on a covered button is refused and reaches nothing",
+                  covered.returncode != 0 and "nothing yet" in after,
+                  (covered.stderr.strip().splitlines() or [""])[-1][:120] + " / " + after[-60:])
+        trusted = live.act(sock_a, "alpha", alpha, "click the Confirm order button", "click")
+        after = live.text(sock_a, "alpha", alpha)
+        check.row("click delivers trusted pointer down, up and click",
+                  trusted.returncode == 0
+                  and "confirm saw pointerdown,mousedown,pointerup,mouseup,click" in after, after[-90:])
+
         foreign = live.cli("browser", "snapshot", "--socket", sock_a, "--owner", "beta", "--tab-id", alpha)
         check.row("another owner cannot read a tab", "OWNER_MISMATCH" in foreign.stderr, foreign.stderr.strip())
 

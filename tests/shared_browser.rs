@@ -77,6 +77,12 @@ struct WireState {
     withhold_navigation_reply: AtomicBool,
     reject_snapshot: AtomicBool,
     navigate_during_snapshot: AtomicBool,
+    script_clicks: AtomicUsize,
+    mouse_releases: AtomicUsize,
+    click_intercepted: AtomicBool,
+    lose_mouse_press_reply: AtomicBool,
+    withhold_mouse_release_reply: AtomicBool,
+    mouse_presses: AtomicUsize,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
     handshake_gate: Mutex<Option<Arc<SnapshotGate>>>,
     create_reply_gate: Mutex<Option<Arc<SnapshotGate>>>,
@@ -145,7 +151,9 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
     // A missing navigation receipt must leave the fake connection alive beyond
     // the driver's response deadline so fresh observation is actually exercised.
     const MISSING_RECEIPT_SERVER_GUARD: Duration = Duration::from_secs(15);
-    let read_guard = if state.withhold_navigation_reply.load(Ordering::SeqCst) {
+    let read_guard = if state.withhold_navigation_reply.load(Ordering::SeqCst)
+        || state.withhold_mouse_release_reply.load(Ordering::SeqCst)
+    {
         MISSING_RECEIPT_SERVER_GUARD
     } else {
         TEST_IO_TIMEOUT
@@ -263,6 +271,43 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                                 json!({"code": -1, "message": "fixture snapshot unavailable"});
                         } else {
                             response["result"] = json!({"nodes": []});
+                        }
+                    }
+                    "DOM.resolveNode" => {
+                        response["result"] = json!({"object":{"objectId":"fixture-object"}});
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let function = request["params"]["functionDeclaration"].as_str().unwrap();
+                        let value = if function.starts_with("function(x,y)") {
+                            json!(!state.click_intercepted.load(Ordering::SeqCst))
+                        } else if function.contains("elementFromPoint") {
+                            json!({"x":20.0,"y":20.0,"hit":!state.click_intercepted.load(Ordering::SeqCst)})
+                        } else if function.contains("getAttribute") {
+                            json!({"name":"Fixture action","visible":true,"enabled":true})
+                        } else {
+                            if function.contains("this.click()") {
+                                state.script_clicks.fetch_add(1, Ordering::SeqCst);
+                            }
+                            json!(true)
+                        };
+                        response["result"] = json!({"result":{"value":value}});
+                    }
+                    "Input.dispatchMouseEvent" => {
+                        match request["params"]["type"].as_str().unwrap() {
+                            "mousePressed" => {
+                                state.mouse_presses.fetch_add(1, Ordering::SeqCst);
+                                if state.lose_mouse_press_reply.load(Ordering::SeqCst) {
+                                    let _ = socket.close(None);
+                                    return;
+                                }
+                            }
+                            "mouseReleased" => {
+                                state.mouse_releases.fetch_add(1, Ordering::SeqCst);
+                                if state.withhold_mouse_release_reply.load(Ordering::SeqCst) {
+                                    continue;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     "Input.dispatchKeyEvent" | "Page.navigate" => {
@@ -794,6 +839,107 @@ fn shared_browser_stop_does_not_wait_for_an_already_dispatched_create_reply() {
             usize::from(policy == "close")
         );
     }
+}
+
+#[test]
+fn shared_browser_click_uses_pointer_input_and_rejects_an_intercepted_target() {
+    let chrome = FakeChrome::new();
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("worker");
+    let plan = click_plan(&broker, &tab);
+    let clicked = broker.adapter(
+        "worker",
+        &tab,
+        json!({"kind":"execute","plan":plan.clone()}),
+    );
+    assert_eq!(clicked["kind"], "executed");
+    assert_eq!(
+        chrome.state.mouse_releases.load(Ordering::SeqCst),
+        1,
+        "click must send browser pointer input"
+    );
+    assert_eq!(
+        chrome.state.script_clicks.load(Ordering::SeqCst),
+        0,
+        "DOM .click() does not deliver trusted pointer events"
+    );
+    chrome.state.click_intercepted.store(true, Ordering::SeqCst);
+    let blocked = broker.adapter("worker", &tab, json!({"kind":"execute","plan":plan}));
+    assert_eq!(blocked["data"]["code"], "STALE_TARGET");
+    assert_eq!(
+        chrome.state.mouse_releases.load(Ordering::SeqCst),
+        1,
+        "an overlay must not receive the click"
+    );
+}
+
+/// A click on the fixture's one actionable node, planned from a fresh snapshot.
+fn click_plan(broker: &Broker, tab: &str) -> Value {
+    let raw = broker.adapter("worker", tab, json!({"kind":"snapshot"}));
+    assert_eq!(raw["kind"], "snapshot", "{raw}");
+    json!({"contract":"jevish.browser/v1","snapshot_id":raw["data"]["snapshot_id"],"document":raw["data"]["document"],"operation":"click","target":{"element_id":"e1","fingerprint":"","backend_node_id":42},"value":null,"confidence":1.0,"margin":1.0})
+}
+
+#[test]
+fn shared_browser_click_with_a_lost_press_reply_is_never_pressed_again() {
+    let chrome = FakeChrome::new();
+    let lose = &chrome.state.lose_mouse_press_reply;
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("worker");
+    let plan = click_plan(&broker, &tab);
+    lose.store(true, Ordering::SeqCst);
+    let outcome = broker.adapter(
+        "worker",
+        &tab,
+        json!({"kind":"execute","plan":plan.clone()}),
+    );
+    assert_eq!(outcome["data"]["code"], "ACTION_UNCONFIRMED", "{outcome}");
+    lose.store(false, Ordering::SeqCst);
+    let again = broker.adapter("worker", &tab, json!({"kind":"execute","plan":plan}));
+    assert_eq!(again["kind"], "error", "{again}");
+    assert_eq!(
+        chrome.state.mouse_presses.load(Ordering::SeqCst),
+        1,
+        "a press whose outcome is unknown must not be sent again"
+    );
+    assert_eq!(
+        chrome.state.mouse_releases.load(Ordering::SeqCst),
+        0,
+        "no release may follow a press that was never confirmed"
+    );
+    assert_eq!(chrome.state.script_clicks.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn shared_browser_click_with_a_lost_release_reply_is_never_clicked_again() {
+    let chrome = FakeChrome::new();
+    chrome
+        .state
+        .withhold_mouse_release_reply
+        .store(true, Ordering::SeqCst);
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("worker");
+    let plan = click_plan(&broker, &tab);
+    let outcome = broker.adapter(
+        "worker",
+        &tab,
+        json!({"kind":"execute","plan":plan.clone()}),
+    );
+    assert_eq!(
+        outcome["data"]["status"], "navigation_indeterminate",
+        "{outcome}"
+    );
+    let observed = broker.adapter("worker", &tab, json!({"kind":"snapshot"}));
+    assert_eq!(observed["kind"], "snapshot", "{observed}");
+    let replayed = broker.adapter("worker", &tab, json!({"kind":"execute","plan":plan}));
+    assert_eq!(replayed["data"]["code"], "ACTION_UNCONFIRMED", "{replayed}");
+    assert_eq!(chrome.state.mouse_presses.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        chrome.state.mouse_releases.load(Ordering::SeqCst),
+        1,
+        "a click whose outcome is unknown must not be sent again"
+    );
+    assert_eq!(chrome.state.script_clicks.load(Ordering::SeqCst), 0);
 }
 
 #[test]
