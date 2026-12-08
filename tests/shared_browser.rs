@@ -71,6 +71,9 @@ struct WireState {
     closes: AtomicUsize,
     reject_create: AtomicBool,
     close_after_navigation: AtomicBool,
+    withhold_navigation_reply: AtomicBool,
+    reject_snapshot: AtomicBool,
+    navigate_during_snapshot: AtomicBool,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
     handshake_gate: Mutex<Option<Arc<SnapshotGate>>>,
     create_reply_gate: Mutex<Option<Arc<SnapshotGate>>>,
@@ -127,7 +130,15 @@ impl Drop for FakeChrome {
 }
 
 fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
-    stream.set_read_timeout(Some(TEST_IO_TIMEOUT)).unwrap();
+    // A missing navigation receipt must leave the fake connection alive beyond
+    // the driver's response deadline so fresh observation is actually exercised.
+    const MISSING_RECEIPT_SERVER_GUARD: Duration = Duration::from_secs(15);
+    let read_guard = if state.withhold_navigation_reply.load(Ordering::SeqCst) {
+        MISSING_RECEIPT_SERVER_GUARD
+    } else {
+        TEST_IO_TIMEOUT
+    };
+    stream.set_read_timeout(Some(read_guard)).unwrap();
     stream.set_write_timeout(Some(TEST_IO_TIMEOUT)).unwrap();
     let gate = state.handshake_gate.lock().unwrap().clone();
     if let Some(gate) = gate {
@@ -142,6 +153,7 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
         return;
     };
     let mut target = String::new();
+    let mut revision = "revision-1";
     while let Ok(message) = socket.read() {
         let Message::Text(text) = message else {
             continue;
@@ -190,7 +202,7 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                 );
                 match method {
                     "Page.getFrameTree" => {
-                        response["result"] = json!({"frameTree": {"frame": {"id": target, "loaderId": "revision-1", "url": "about:blank"}}})
+                        response["result"] = json!({"frameTree": {"frame": {"id": target, "loaderId": revision, "url": "about:blank"}}})
                     }
                     "Runtime.evaluate" => {
                         response["result"] = json!({"result": {"value": "Fixture"}})
@@ -205,10 +217,23 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                                 .recv_timeout(TEST_IO_TIMEOUT)
                                 .unwrap();
                         }
-                        response["result"] = json!({"nodes": []});
+                        if state.navigate_during_snapshot.swap(false, Ordering::SeqCst) {
+                            revision = "revision-2";
+                        }
+                        if state.reject_snapshot.load(Ordering::SeqCst) {
+                            response["error"] =
+                                json!({"code": -1, "message": "fixture snapshot unavailable"});
+                        } else {
+                            response["result"] = json!({"nodes": []});
+                        }
                     }
                     "Input.dispatchKeyEvent" | "Page.navigate" => {
                         state.effects.fetch_add(1, Ordering::SeqCst);
+                        if method == "Page.navigate"
+                            && state.withhold_navigation_reply.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if method == "Page.navigate"
                             && state.close_after_navigation.load(Ordering::SeqCst)
                         {
@@ -599,7 +624,7 @@ fn shared_browser_invalid_metadata_does_not_echo_file_contents() {
 }
 
 #[test]
-fn shared_browser_indeterminate_navigation_quarantines_only_its_handle() {
+fn shared_browser_indeterminate_navigation_requires_a_snapshot_only_on_its_handle() {
     let chrome = FakeChrome::new();
     let broker = Broker::start(&chrome, 2, "keep");
     let a = broker.create("google");
@@ -616,11 +641,11 @@ fn shared_browser_indeterminate_navigation_quarantines_only_its_handle() {
     let listed = broker.command("list", "google", None);
     let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(
-        listed[0]["status"], "uncertain",
+        listed[0]["status"], "needs_snapshot",
         "an unconfirmed navigation must not leave a ready handle"
     );
     let rejected = broker.adapter("google", &a, json!({"kind":"execute","plan":plan}));
-    assert_eq!(rejected["data"]["code"], "TAB_UNCERTAIN");
+    assert_eq!(rejected["data"]["code"], "NEEDS_SNAPSHOT");
     assert_eq!(
         chrome.state.effects.load(Ordering::SeqCst),
         1,
@@ -716,4 +741,126 @@ fn shared_browser_stop_does_not_wait_for_an_already_dispatched_create_reply() {
             usize::from(policy == "close")
         );
     }
+}
+
+#[test]
+fn shared_browser_failed_observation_does_not_prevent_explicit_owned_close() {
+    let chrome = FakeChrome::new();
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("worker");
+    chrome.state.reject_snapshot.store(true, Ordering::SeqCst);
+    let failed = broker.adapter("worker", &tab, json!({"kind":"snapshot"}));
+    assert_eq!(failed["data"]["code"], "OBSERVATION_FAILED");
+    let closed = broker.command("close", "worker", Some(&tab));
+    assert!(
+        closed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+    assert_eq!(chrome.state.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shared_browser_navigation_during_snapshot_rejects_mixed_document() {
+    let chrome = FakeChrome::new();
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("worker");
+    chrome
+        .state
+        .navigate_during_snapshot
+        .store(true, Ordering::SeqCst);
+    let mixed = broker.adapter("worker", &tab, json!({"kind":"snapshot"}));
+    assert_eq!(
+        mixed["data"]["code"], "STALE_DOCUMENT",
+        "mixed accessibility and document identity must not be returned as a valid snapshot"
+    );
+    let fresh = broker.adapter("worker", &tab, json!({"kind":"snapshot"}));
+    assert_eq!(fresh["kind"], "snapshot");
+    assert_eq!(fresh["data"]["document"]["revision"], "revision-2");
+}
+
+#[test]
+fn shared_browser_direct_commands_observe_and_open_without_adapter_plumbing() {
+    let chrome = FakeChrome::new();
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("worker");
+    let observed = broker.command("snapshot", "worker", Some(&tab));
+    assert!(
+        observed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    let raw: Value = serde_json::from_slice(&observed.stdout).unwrap();
+    assert_eq!(raw["document"]["url"], "about:blank");
+    let foreign = broker.command("snapshot", "other", Some(&tab));
+    assert!(!foreign.status.success());
+    assert!(String::from_utf8_lossy(&foreign.stderr).contains("OWNER_MISMATCH"));
+    for (url, allowed) in [
+        ("javascript:alert(1)", false),
+        ("https://example.test/", true),
+    ] {
+        let opened = cli(&[
+            "browser",
+            "open",
+            "--socket",
+            broker.socket.to_str().unwrap(),
+            "--owner",
+            "worker",
+            "--tab-id",
+            &tab,
+            "--url",
+            url,
+        ]);
+        assert_eq!(
+            opened.status.success(),
+            allowed,
+            "{}",
+            String::from_utf8_lossy(&opened.stderr)
+        );
+    }
+    assert_eq!(chrome.state.effects.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shared_browser_unknown_navigation_allows_observation_but_not_action_replay() {
+    let chrome = FakeChrome::new();
+    chrome
+        .state
+        .withhold_navigation_reply
+        .store(true, Ordering::SeqCst);
+    let broker = Broker::start(&chrome, 1, "keep");
+    let tab = broker.create("google");
+    let snapshot = broker.adapter("google", &tab, json!({"kind":"snapshot"}));
+    let plan = json!({"contract":"jevish.browser/v1","snapshot_id":snapshot["data"]["snapshot_id"],"document":snapshot["data"]["document"],"operation":"open","target":null,"value":"https://example.test/","confidence":1.0,"margin":1.0});
+    let outcome = broker.adapter(
+        "google",
+        &tab,
+        json!({"kind":"execute","plan":plan.clone()}),
+    );
+    assert_eq!(outcome["data"]["status"], "navigation_indeterminate");
+    let blocked = broker.adapter(
+        "google",
+        &tab,
+        json!({"kind":"execute","plan":plan.clone()}),
+    );
+    assert_eq!(blocked["data"]["code"], "NEEDS_SNAPSHOT");
+    let observed = broker.adapter("google", &tab, json!({"kind":"snapshot"}));
+    assert_eq!(
+        observed["kind"], "snapshot",
+        "uncertainty must not kill a readable tab"
+    );
+    let replayed = broker.adapter("google", &tab, json!({"kind":"execute","plan":plan}));
+    assert_eq!(replayed["data"]["code"], "ACTION_UNCONFIRMED");
+    assert_eq!(
+        chrome.state.effects.load(Ordering::SeqCst),
+        1,
+        "the uncertain navigation must not replay"
+    );
+    let next = json!({"contract":"jevish.browser/v1","snapshot_id":observed["data"]["snapshot_id"],"document":observed["data"]["document"],"operation":"press","target":null,"value":"Tab","confidence":1.0,"margin":1.0});
+    let continued = broker.adapter("google", &tab, json!({"kind":"execute","plan":next}));
+    assert_eq!(
+        continued["kind"], "executed",
+        "a new action can follow fresh observation"
+    );
+    assert_eq!(chrome.state.effects.load(Ordering::SeqCst), 3);
 }

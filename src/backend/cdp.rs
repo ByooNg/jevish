@@ -1008,6 +1008,8 @@ impl BrowserBackend for CdpBackend {
         let document = self.document()?;
         let result = self.call("Accessibility.getFullAXTree", json!({}))?;
         let nodes = Self::parse_nodes(&result)?;
+        // Do not label accessibility nodes from a redirect with the previous document.
+        check_document(&self.frame_document()?, &document)?;
         let captured_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let mut digest = Sha256::new();
         digest.update(serde_json::to_vec(&(&document, &nodes))?);
@@ -1314,6 +1316,7 @@ mod tests {
                 json!({"id":request["id"],"sessionId":"other-session","result":{"nodes":[{"nodeId":"foreign"}]}}),
             );
             browser_reply(socket, &request, json!({"nodes":[{"nodeId":"owned"}]}));
+            browser_frame_document(socket, &doc("https://a.test/", "frame", "loader"));
             let close = browser_request(socket, "Target.closeTarget", None);
             assert_eq!(close["params"], json!({"targetId":"owned-target"}));
             browser_reply(socket, &close, json!({"success":true}));

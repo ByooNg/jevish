@@ -76,6 +76,26 @@ enum BrowserCommand {
         #[arg(long)]
         owner: String,
     },
+    /// Read a fresh snapshot of this owner's tab without a process adapter.
+    Snapshot {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        tab_id: String,
+    },
+    /// Navigate this owner's tab once to an explicit HTTP(S) URL; never retry.
+    Open {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        tab_id: String,
+        #[arg(long)]
+        url: String,
+    },
     /// Serve one process-adapter request on the named owned tab.
     Adapter {
         #[arg(long)]
@@ -574,6 +594,14 @@ fn explore_and_click(
 }
 
 #[cfg(unix)]
+fn owned_snapshot(socket: &Path, owner: &str, tab_id: &str) -> Result<RawSnapshot> {
+    match jevish::browser::adapter_request(socket, owner, tab_id, AdapterRequest::Snapshot)? {
+        AdapterResponse::Snapshot(raw) => Ok(raw),
+        _ => anyhow::bail!("unexpected browser response kind"),
+    }
+}
+
+#[cfg(unix)]
 fn browser_command(command: BrowserCommand) -> Result<()> {
     use jevish::browser::{self, Request, Response};
     let (socket, request) = match command {
@@ -597,6 +625,49 @@ fn browser_command(command: BrowserCommand) -> Result<()> {
             tab_id,
         } => {
             return output(&browser::adapter(&socket, owner, tab_id));
+        }
+        BrowserCommand::Snapshot {
+            socket,
+            owner,
+            tab_id,
+        } => {
+            return output(&owned_snapshot(&socket, &owner, &tab_id)?);
+        }
+        BrowserCommand::Open {
+            socket,
+            owner,
+            tab_id,
+            url,
+        } => {
+            let parsed =
+                url::Url::parse(&url).context("INVALID_URL: expected an absolute HTTP(S) URL")?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+                "INVALID_URL: expected an absolute HTTP(S) URL"
+            );
+            let raw = owned_snapshot(&socket, &owner, &tab_id)?;
+            let plan = ActionPlan {
+                contract: CONTRACT_VERSION.into(),
+                snapshot_id: raw.snapshot_id,
+                document: raw.document,
+                operation: Operation::Open,
+                target: None,
+                value: Some(url),
+                confidence: 1.0,
+                margin: 1.0,
+            };
+            let response = browser::adapter_request(
+                &socket,
+                &owner,
+                &tab_id,
+                AdapterRequest::Execute {
+                    plan: Box::new(plan),
+                },
+            )?;
+            return match response {
+                AdapterResponse::Executed(result) => output(&result),
+                _ => anyhow::bail!("unexpected browser response kind"),
+            };
         }
         BrowserCommand::Create { socket, owner } => (socket, Request::Create { owner }),
         BrowserCommand::List { socket, owner } => (socket, Request::List { owner }),

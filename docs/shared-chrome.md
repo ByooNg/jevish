@@ -57,6 +57,19 @@ jevish browser create --socket "$RUNTIME_DIR/browser.sock" --owner other
 
 Each result contains `tab_id`. These are broker handles with a per-run epoch, not Chrome tab indices or credentials. Keep each owner/handle pair with its worker. A handle from an earlier broker run cannot silently select a new tab.
 
+## Open and observe a tab
+
+Use the owner and returned tab handle directly:
+
+```sh
+jevish browser open --socket "$RUNTIME_DIR/browser.sock" \
+  --owner google --tab-id "$GOOGLE_TAB" --url https://docs.google.com/
+jevish browser snapshot --socket "$RUNTIME_DIR/browser.sock" \
+  --owner google --tab-id "$GOOGLE_TAB"
+```
+
+`open` takes a fresh snapshot and dispatches one literal HTTP(S) navigation. It does not select a target or need a model decision. An indeterminate result is not completion: observe the tab before choosing another action. Neither command retries a browser action or changes tab ownership. Snapshots check document identity before and after reading the accessibility tree; a transition returns `STALE_DOCUMENT` rather than mixed evidence. Snapshot output can contain private page content; do not retain it in shared logs.
+
 ## Use the existing pipeline
 
 Use the broker as the existing process adapter. For the Google worker, with its returned handle:
@@ -90,7 +103,11 @@ Passwords, tokens and other secrets must not enter binding/decision artifacts or
 | Pending creation or a create send with an uncertain outcome | Occupies capacity; no automatic creation replay |
 | Connection/admission failure proven to precede the first create send | Reservation is released; no tab was created by that request |
 | Stale document/target | Rejected without retargeting; capture a new snapshot |
-| Other browser failure or unconfirmed close | Tab is quarantined, capacity retained; no automatic write replay or session reassignment |
+| Unconfirmed action or navigation | Connection remains available for observation; further actions return `NEEDS_SNAPSHOT` until a fresh snapshot succeeds |
+| Repeating the latest unconfirmed action on the same document/target | Rejected with `ACTION_UNCONFIRMED`, even after observation; inspect application state rather than replaying it |
+| Lost/unavailable connection or unconfirmed close | No silent reconnection, retargeting or mutation replay; capacity remains bounded |
+
+A fresh snapshot does not prove that a remote business operation failed or succeeded. The harness must reconcile application state and its approval record before planning a different action. The broker never automatically repeats the unconfirmed action; it retains only a bounded fingerprint of the latest one, not an exactly-once business-operation ledger. Ordinary redirects do not permanently disable a readable tab.
 
 Owner labels prevent accidental cross-worker access. They are not authentication against malicious code running as the same OS user. Filesystem permissions protect the local socket from other OS users.
 

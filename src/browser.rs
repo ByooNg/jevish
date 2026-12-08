@@ -5,10 +5,11 @@
 //! tabs can overlap, while an owner cannot accidentally address another tab.
 
 use crate::backend::{BrowserBackend, cdp::CdpBackend};
-use crate::contracts::{AdapterRequest, AdapterResponse, CONTRACT_VERSION};
+use crate::contracts::{ActionPlan, AdapterRequest, AdapterResponse, CONTRACT_VERSION};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,7 +28,14 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const SOCKET_INPUT_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(180);
 
-type Tab = Arc<Mutex<Option<CdpBackend>>>;
+#[derive(Default)]
+struct TabSession {
+    backend: Option<CdpBackend>,
+    needs_snapshot: bool,
+    uncertain_action: Option<[u8; 32]>,
+}
+
+type Tab = Arc<Mutex<TabSession>>;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum ExitPolicy {
@@ -215,7 +223,11 @@ impl Broker {
         };
         let mut registry = self.registry.lock().map_err(|_| internal())?;
         registry.slots.get_mut(&id).ok_or_else(internal)?.tab =
-            Some(Arc::new(Mutex::new(Some(tab))));
+            Some(Arc::new(Mutex::new(TabSession {
+                backend: Some(tab),
+                needs_snapshot: false,
+                uncertain_action: None,
+            })));
         Ok(Response::Created { tab_id: id })
     }
 
@@ -245,8 +257,9 @@ impl Broker {
                 let status = match &slot.tab {
                     None => "uncertain",
                     Some(tab) => match tab.try_lock() {
-                        Ok(guard) if guard.is_some() => "ready",
-                        Ok(_) => "uncertain",
+                        Ok(guard) if guard.backend.is_none() => "unavailable",
+                        Ok(guard) if guard.needs_snapshot => "needs_snapshot",
+                        Ok(_) => "ready",
                         Err(std::sync::TryLockError::WouldBlock) => "busy",
                         Err(_) => "uncertain",
                     },
@@ -270,7 +283,7 @@ impl Broker {
     fn operate<T>(
         &self,
         tab: &Tab,
-        effect: impl FnOnce(&mut Option<CdpBackend>) -> std::result::Result<T, Failure>,
+        effect: impl FnOnce(&mut TabSession) -> std::result::Result<T, Failure>,
     ) -> std::result::Result<T, Failure> {
         let mut guard = tab.lock().map_err(|_| internal())?;
         // A request can pass handle-level admission, then wait behind another
@@ -288,44 +301,63 @@ impl Broker {
     ) -> std::result::Result<AdapterResponse, Failure> {
         let tab = self.tab(owner, id)?;
         self.operate(&tab, |guard| {
-            let backend = guard.as_mut().ok_or_else(uncertain)?;
-            let result = match request {
-                AdapterRequest::Snapshot => backend.snapshot().map(AdapterResponse::Snapshot),
+            let is_snapshot = matches!(&request, AdapterRequest::Snapshot);
+            let action = match &request {
+                AdapterRequest::Snapshot => None,
                 AdapterRequest::Execute { plan } => {
                     if plan.contract != CONTRACT_VERSION {
-                        return Err(Failure::new(
-                            "INVALID_PLAN",
-                            "The action plan contract is not supported.",
-                        ));
+                        return Err(Failure::new("INVALID_PLAN", "The action plan contract is not supported."));
                     }
-                    backend.execute(&plan).map(AdapterResponse::Executed)
+                    if guard.needs_snapshot { return Err(needs_snapshot()); }
+                    let fingerprint = action_fingerprint(plan)?;
+                    if guard.uncertain_action == Some(fingerprint) {
+                        return Err(Failure::new("ACTION_UNCONFIRMED", "This action's outcome is unconfirmed; inspect application state instead of repeating it."));
+                    }
+                    Some(fingerprint)
                 }
+            };
+            let backend = guard.backend.as_mut().ok_or_else(uncertain)?;
+            let result = match request {
+                AdapterRequest::Snapshot => backend.snapshot().map(AdapterResponse::Snapshot),
+                AdapterRequest::Execute { plan } => backend.execute(&plan).map(AdapterResponse::Executed),
             };
             match result {
                 Ok(response) => {
-                    // A lost navigation reply is a valid outcome, not permission
-                    // to keep sending actions on an uncertain persistent session.
-                    if matches!(&response, AdapterResponse::Executed(result) if result.status == "navigation_indeterminate") {
-                        *guard = None;
+                    match &response {
+                        AdapterResponse::Snapshot(snapshot) => {
+                            if snapshot.document.context_id.is_empty() || snapshot.document.url.is_empty() || snapshot.document.revision.is_empty() {
+                                guard.needs_snapshot = true;
+                                return Err(Failure::new("OBSERVATION_FAILED", "No complete document identity was observed."));
+                            }
+                            guard.needs_snapshot = false;
+                        }
+                        AdapterResponse::Executed(result) if result.status == "navigation_indeterminate" => {
+                            // Preserve the connection for observation, not replay.
+                            // Dropping it here made routine redirects impossible to inspect.
+                            guard.needs_snapshot = true;
+                            guard.uncertain_action = action;
+                        }
+                        _ => {}
                     }
                     Ok(response)
                 }
                 Err(error) => {
-                    // These rejections precede action dispatch. Every other failure
-                    // quarantines this exact session rather than replaying a write.
                     let text = error.to_string();
                     let known = ["STALE_DOCUMENT", "STALE_TARGET", "FRESHNESS_DISAGREE"]
-                        .into_iter()
-                        .find(|code| text.starts_with(&format!("{code}:")));
+                        .into_iter().find(|code| text.starts_with(&format!("{code}:")));
                     if let Some(code) = known {
-                        Err(Failure::new(
-                            code,
-                            "The planned document or target changed; take a new snapshot.",
-                        ))
-                    } else {
-                        *guard = None;
-                        Err(uncertain())
+                        return Err(Failure::new(code, "The planned document or target changed; take a new snapshot."));
                     }
+                    guard.needs_snapshot = true;
+                    if action.is_some() { guard.uncertain_action = action; }
+                    if text.starts_with("CDP_SESSION_DETACHED:") || text.starts_with("CDP_CONNECTION_CLOSED:") {
+                        guard.backend = None;
+                    }
+                    Err(if is_snapshot {
+                        Failure::new("OBSERVATION_FAILED", "The current tab could not be read; no action was replayed.")
+                    } else {
+                        Failure::new("ACTION_UNCONFIRMED", "The outcome is unconfirmed; take a fresh snapshot before another action.")
+                    })
                 }
             }
         })
@@ -334,9 +366,10 @@ impl Broker {
     fn close(&self, owner: &str, id: &str) -> std::result::Result<Response, Failure> {
         let tab = self.tab(owner, id)?;
         self.operate(&tab, |guard| {
-            let backend = guard.as_mut().ok_or_else(uncertain)?;
+            // Explicit cleanup uses the owned target ID, not page accessibility.
+            let backend = guard.backend.as_mut().ok_or_else(uncertain)?;
             let closed = backend.close_tab();
-            *guard = None;
+            guard.backend = None;
             if closed.is_err() {
                 return Err(uncertain());
             }
@@ -390,7 +423,7 @@ impl Broker {
             let mut guard = tab
                 .lock()
                 .map_err(|_| anyhow::anyhow!("tab state unavailable"))?;
-            match guard.take() {
+            match guard.backend.take() {
                 Some(mut backend) => {
                     if backend.close_tab().is_err() {
                         failures += 1;
@@ -404,6 +437,30 @@ impl Broker {
         }
         Ok(())
     }
+}
+
+fn needs_snapshot() -> Failure {
+    Failure::new(
+        "NEEDS_SNAPSHOT",
+        "Take a fresh snapshot before continuing after an unconfirmed outcome.",
+    )
+}
+
+fn action_fingerprint(plan: &ActionPlan) -> std::result::Result<[u8; 32], Failure> {
+    let target = plan
+        .target
+        .as_ref()
+        .map(|target| (&target.fingerprint, target.backend_node_id));
+    let data = (
+        &plan.document.url,
+        &plan.document.context_id,
+        &plan.document.revision,
+        plan.operation,
+        target,
+        &plan.value,
+    );
+    let bytes = serde_json::to_vec(&data).map_err(|_| internal())?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 fn stopping() -> Failure {
@@ -596,6 +653,28 @@ pub fn request(socket: &Path, request: &Request) -> Result<Response> {
     read_frame(&mut stream, MAX_RESPONSE_BYTES)
 }
 
+/// Send one request to an explicit owned tab, returning errors without replaying it.
+pub fn adapter_request(
+    socket: &Path,
+    owner: &str,
+    tab_id: &str,
+    body: AdapterRequest,
+) -> Result<AdapterResponse> {
+    match request(
+        socket,
+        &Request::Adapter {
+            owner: owner.into(),
+            tab_id: tab_id.into(),
+            request: body,
+        },
+    )? {
+        Response::Adapter(AdapterResponse::Error { code, message })
+        | Response::Error { code, message } => bail!("{code}: {message}"),
+        Response::Adapter(response) => Ok(response),
+        _ => bail!("unexpected browser response kind"),
+    }
+}
+
 /// Existing process-adapter protocol, with no endpoint, credential or page dump in errors.
 pub fn adapter(socket: &Path, owner: String, tab_id: String) -> AdapterResponse {
     let request_body = match read_frame(std::io::stdin().lock(), MAX_REQUEST_BYTES) {
@@ -631,7 +710,7 @@ mod tests {
     #[test]
     fn queued_tab_effects_are_fenced_after_stop() {
         let broker = Arc::new(Broker::new("ws://127.0.0.1:1".into(), 3).unwrap());
-        let tab: Tab = Arc::new(Mutex::new(None));
+        let tab: Tab = Arc::new(Mutex::new(TabSession::default()));
         let effects = Arc::new(AtomicUsize::new(0));
         let held = tab.lock().unwrap();
         let (entered, passed_outer_check) = mpsc::channel();

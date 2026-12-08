@@ -1,6 +1,6 @@
 # Shared Chrome design model
 
-`SharedChrome.tla` is a finite abstract design model of an owned-tab broker. It does not prove the Rust implementation. Run the checker from the repository root:
+`SharedChrome.tla` is a finite abstract design model of the owned-tab broker at `fc3f706`. It does not prove the Rust implementation. The later observation-first recovery policy is outside this model: successful fresh observation can admit a different action, while the latest identical unconfirmed action remains blocked. The model's terminal `uncertainExecute` phase must not be presented as proof of that newer recovery policy. Its recorded counts apply only to these unchanged model inputs. Run the checker from the repository root:
 
 ```sh
 npx --yes everystate@0.4.6 -json -workers 2 spec/SharedChrome.tla
