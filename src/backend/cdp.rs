@@ -591,6 +591,11 @@ impl CdpBackend {
     }
 
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+        // A closed WebSocket will not be reused; Darwin can reject socket-option
+        // changes after shutdown, masking the already-observed close outcome.
+        if timeout.is_none() && !self.socket.can_read() {
+            return Ok(());
+        }
         let result = match self.socket.get_mut() {
             MaybeTlsStream::Plain(stream) => stream.set_read_timeout(timeout),
             MaybeTlsStream::NativeTls(stream) => stream.get_ref().set_read_timeout(timeout),
@@ -622,8 +627,8 @@ impl CdpBackend {
         let id = self.send_raw(session.as_deref(), method, params)?;
         let result = self.wait_navigation(id, method, &expected.context_id);
         self.pending_scopes.remove(&id);
-        self.set_read_timeout(None)?;
-        match result? {
+        let restored = self.set_read_timeout(None);
+        match Self::navigation_after_cleanup(result, restored)? {
             NavigationCall::Completed {
                 value,
                 navigated: true,
@@ -655,6 +660,20 @@ impl CdpBackend {
         }
     }
 
+    fn navigation_after_cleanup(
+        result: Result<NavigationCall>,
+        restored: Result<()>,
+    ) -> Result<NavigationCall> {
+        // Cleanup cannot turn an unconfirmed dispatch into a definitive failure
+        // or hide the browser's rejection. Only a completed result requires a
+        // reusable read configuration before it can be returned as completed.
+        match result {
+            Err(error) => Err(error),
+            Ok(NavigationCall::Indeterminate) => Ok(NavigationCall::Indeterminate),
+            Ok(completed) => restored.map(|()| completed),
+        }
+    }
+
     fn wait_navigation(
         &mut self,
         id: u64,
@@ -670,8 +689,11 @@ impl CdpBackend {
             if remaining.is_zero() {
                 break;
             }
-            self.set_read_timeout(Some(remaining))?;
+            if self.set_read_timeout(Some(remaining)).is_err() {
+                return Ok(NavigationCall::Indeterminate);
+            }
             let message = match self.socket.read() {
+                Ok(Message::Close(_)) => return Ok(NavigationCall::Indeterminate),
                 Ok(message) => message,
                 Err(tungstenite::Error::Io(error))
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
@@ -2171,6 +2193,83 @@ mod tests {
         assert_eq!(
             backend.call("Runtime.evaluate", json!({})).unwrap(),
             json!({"active":true})
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_cleanup_preserves_uncertainty_and_original_rejection() {
+        let restored = || Err(anyhow::anyhow!("timeout restoration failed"));
+        assert_eq!(
+            CdpBackend::navigation_after_cleanup(Ok(NavigationCall::Indeterminate), restored())
+                .unwrap(),
+            NavigationCall::Indeterminate
+        );
+        let error = CdpBackend::navigation_after_cleanup(
+            Err(anyhow::anyhow!("CDP rejected the action")),
+            restored(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "CDP rejected the action");
+        let completed = || NavigationCall::Completed {
+            value: json!({}),
+            navigated: false,
+        };
+        assert!(CdpBackend::navigation_after_cleanup(Ok(completed()), restored()).is_err());
+        assert_eq!(
+            CdpBackend::navigation_after_cleanup(Ok(completed()), Ok(())).unwrap(),
+            completed()
+        );
+    }
+
+    #[test]
+    fn navigation_close_frame_is_terminal_before_peer_tcp_teardown() {
+        let (release, held) = std::sync::mpsc::channel();
+        let (endpoint, server) = browser_server(move |socket| {
+            browser_request(socket, "Runtime.callFunctionOn", None);
+            socket.close(None).unwrap();
+            held.recv_timeout(BROWSER_TEST_IO_TIMEOUT).unwrap();
+        });
+        let mut backend = CdpBackend::connect_browser_socket(&endpoint).unwrap();
+        let outcome = backend
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap();
+        assert_eq!(outcome, NavigationCall::Indeterminate);
+        assert!(backend.pending_scopes.is_empty());
+        assert_eq!(
+            backend.next_id, 2,
+            "the dispatched action must not be replayed"
+        );
+        drop(backend);
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn closed_websocket_cleanup_leaves_transport_timeout_unchanged() {
+        let (endpoint, server) = browser_server(|socket| {
+            socket.close(None).unwrap();
+        });
+        let mut backend = CdpBackend::connect_browser_socket(&endpoint).unwrap();
+        assert!(matches!(backend.socket.read().unwrap(), Message::Close(_)));
+        assert!(!backend.socket.can_read());
+        let before = match backend.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.read_timeout().unwrap(),
+            _ => panic!("test requires a plain socket"),
+        };
+        assert!(before.is_some());
+        backend.set_read_timeout(None).unwrap();
+        let after = match backend.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.read_timeout().unwrap(),
+            _ => panic!("test requires a plain socket"),
+        };
+        assert_eq!(
+            after, before,
+            "cleanup must not reconfigure a closed WebSocket transport"
         );
         server.join().unwrap();
     }
