@@ -68,7 +68,9 @@ flowchart TD
 
 With `use`, the browser's first network request waits for keychain access. macOS grants it silently to a vendor-signed browser whose keychain item it already trusts. It asks instead when the browser is signed ad hoc, as Chrome for Testing builds are: each build counts as a different program. Until someone answers, no page loads: `open` returns `navigation_indeterminate` and the next snapshot fails with `OBSERVATION_FAILED`. Answer the system prompt yourself, or use a vendor-signed browser. Do not switch a signed-in profile to `bypass` to get past it.
 
-A profile keeps the choice it was created with. A browser started with the other choice could not decrypt the stored cookies and would discard them, so the server refuses with `PROFILE_KEYCHAIN_MISMATCH`. To change the choice, use a new profile directory and sign in again.
+On macOS, start the broker in the logged-in user's GUI session, for example with a user LaunchAgent. An SSH session can start signed Chrome and load pages while keychain access fails with `errSecInteractionNotAllowed` (-25308): cookies work in memory but are not written to disk. A successful page load is not proof that sign-ins will survive restart. Resolve keychain access in the GUI session; never switch to `bypass` for real sign-ins.
+
+A profile records its keychain choice and canonical browser executable. Another keychain mode or browser product may use a different encryption key and discard stored cookies. The server refuses those changes before launch with `PROFILE_KEYCHAIN_MISMATCH` or `PROFILE_BROWSER_MISMATCH`. A symlink to the same executable is accepted. To change browsers or keychain mode, use a new profile and sign in again.
 
 `--headless` applies only when this server starts the browser. An attached browser keeps the mode it was started in.
 
@@ -93,6 +95,7 @@ The debugging port is reachable by any process on the same machine, as with ever
 | The profile directory is inside a default Chrome or Chromium location, or holds files Jevish did not create | `PROFILE_NOT_DEDICATED`; no browser starts and nothing is written |
 | The profile's recorded endpoint is answered by a browser running on a different profile | That browser is ignored: no tab is created in it and it is never asked to close. The server starts its own browser |
 | `--os-keychain` differs from the value the profile was created with | `PROFILE_KEYCHAIN_MISMATCH`; no browser starts |
+| The browser executable resolves to a different path from the profile's original browser | `PROFILE_BROWSER_MISMATCH`; no browser starts |
 | Another Jevish server is serving the profile | `PROFILE_BUSY`; the running server and its browser are untouched |
 | The browser exits before it exposes its endpoint, for example because a browser without debugging already uses the profile | `BROWSER_START_FAILED`; the start is not repeated |
 | The browser runs but exposes no endpoint within 30 seconds | `BROWSER_START_TIMEOUT`; the server stops the process it started |

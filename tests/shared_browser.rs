@@ -294,8 +294,8 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                         let function = request["params"]["functionDeclaration"].as_str().unwrap();
                         let value = if function.starts_with("function(x,y)") {
                             json!(!state.click_intercepted.load(Ordering::SeqCst))
-                        } else if function.contains("elementFromPoint") {
-                            json!({"x":20.0,"y":20.0,"hit":!state.click_intercepted.load(Ordering::SeqCst)})
+                        } else if function.contains("getBoundingClientRect") {
+                            json!({"x":20.0,"y":20.0,"visible":true})
                         } else if function.contains("getAttribute") {
                             json!({"name":"Fixture action","visible":true,"enabled":true})
                         } else {
@@ -1152,7 +1152,14 @@ impl FakeBrowserApp {
     fn seed_earlier_run(&self, endpoint_port: u16) {
         std::fs::create_dir(&self.profile).unwrap();
         std::fs::set_permissions(&self.profile, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(self.profile.join("jevish-keychain"), "bypass").unwrap();
+        std::fs::write(
+            self.profile.join("jevish-keychain"),
+            serde_json::to_vec(
+                &json!({"keychain":"bypass","executable":self.executable.canonicalize().unwrap()}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             self.profile.join("DevToolsActivePort"),
             format!("{endpoint_port}\n/devtools/browser/fixture\n"),
@@ -1296,6 +1303,33 @@ fn managed_browser_profile_keeps_the_keychain_choice_it_was_created_with() {
         app.launches(),
         1,
         "a browser that would discard the stored sessions must not start"
+    );
+}
+
+#[test]
+fn managed_browser_profile_refuses_a_different_browser_executable() {
+    let chrome = FakeChrome::new();
+    let mut app = FakeBrowserApp::new(&chrome, FAKE_BROWSER_SERVES);
+    let mut first = app.serve_with_keychain("use", "quit", "keep").unwrap();
+    stop(&mut first);
+    let other = app.executable.with_file_name("different-browser");
+    std::fs::copy(&app.executable, &other).unwrap();
+    app.executable = other;
+    let diagnostic = match app.serve_with_keychain("use", "quit", "keep") {
+        Ok(mut unexpected) => {
+            stop(&mut unexpected);
+            panic!("a different browser executable must not open an existing profile");
+        }
+        Err(diagnostic) => diagnostic,
+    };
+    assert!(
+        diagnostic.contains("PROFILE_BROWSER_MISMATCH"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        app.launches(),
+        1,
+        "the replacement must not touch stored sessions"
     );
 }
 

@@ -10,6 +10,7 @@ use crate::backend::cdp::CdpBackend;
 use crate::browser::chrome_endpoint;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -55,7 +56,8 @@ pub enum BrowserExit {
 
 /// Where the browser gets the key that encrypts cookies and saved passwords
 /// in the profile.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OsKeychain {
     /// From the operating system's keychain. The browser's first network
     /// request waits for keychain access, which can need a person at the screen.
@@ -73,6 +75,13 @@ impl OsKeychain {
             Self::Bypass => "bypass",
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileIdentity {
+    keychain: OsKeychain,
+    executable: PathBuf,
 }
 
 pub struct Launch {
@@ -96,15 +105,17 @@ impl ManagedBrowser {
     /// attempted once; a browser that exits or stays silent is an error.
     pub fn acquire(launch: Launch) -> Result<Self> {
         // A bare name would be checked here as a file but searched on PATH by spawn.
-        let executable =
-            std::path::absolute(&launch.executable).context("invalid --browser-executable")?;
+        let executable = launch
+            .executable
+            .canonicalize()
+            .context("BROWSER_EXECUTABLE_UNAVAILABLE: --browser-executable cannot be resolved")?;
         let file = fs::metadata(&executable).ok();
         if !file.is_some_and(|file| file.is_file() && file.mode() & 0o111 != 0) {
             bail!("BROWSER_EXECUTABLE_UNAVAILABLE: --browser-executable is not an executable file")
         }
         let profile = private_profile(&launch.profile)?;
         let profile_lock = lock_profile(&profile)?;
-        bind_keychain(&profile, launch.os_keychain)?;
+        bind_profile(&profile, launch.os_keychain, &executable)?;
         let (endpoint, process_id, child) = match live_browser(&profile) {
             Some((endpoint, process_id)) => (endpoint, process_id, None),
             None => start(&executable, &launch, &profile)?,
@@ -256,26 +267,43 @@ fn lock_profile(profile: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Record the profile's keychain choice on first use and hold later runs to
-/// it. The record also marks the directory as one Jevish created. A browser started with the other choice cannot decrypt the cookies
-/// already in the profile and discards them, which signs every site out.
-fn bind_keychain(profile: &Path, requested: OsKeychain) -> Result<()> {
+/// A browser product and its keychain mode determine the cookie encryption
+/// key. Bind both before starting it: another product can discard cookies even
+/// when both products use the OS keychain. Resolve executable aliases first so
+/// a symlink to the same browser does not count as changing products.
+fn bind_profile(profile: &Path, requested: OsKeychain, executable: &Path) -> Result<()> {
     let record = profile.join(KEYCHAIN_FILE);
-    match fs::read_to_string(&record) {
-        Ok(recorded) if recorded.trim() == requested.name() => Ok(()),
-        Ok(recorded) => bail!(
-            "PROFILE_KEYCHAIN_MISMATCH: this profile was created with --os-keychain {}; changing it would discard its stored sessions",
-            recorded.trim()
-        ),
+    match fs::read(&record) {
+        Ok(bytes) => {
+            let recorded: ProfileIdentity = serde_json::from_slice(&bytes)
+                .context("INVALID_PROFILE_IDENTITY: use a new profile directory")?;
+            if recorded.keychain != requested {
+                bail!(
+                    "PROFILE_KEYCHAIN_MISMATCH: this profile was created with --os-keychain {}; changing it would discard its stored sessions",
+                    recorded.keychain.name()
+                )
+            }
+            if recorded.executable != executable {
+                bail!(
+                    "PROFILE_BROWSER_MISMATCH: use this profile's original browser executable, or a new profile directory"
+                )
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Publish by rename so an interrupted write cannot leave a partial record.
             let staged = profile.join(staged_keychain_name());
             let mut file = File::create(&staged)?;
-            file.write_all(requested.name().as_bytes())?;
+            let identity = ProfileIdentity {
+                keychain: requested,
+                executable: executable.into(),
+            };
+            serde_json::to_writer(&mut file, &identity)?;
+            file.flush()?;
             file.sync_all()?;
-            fs::rename(&staged, &record).context("the profile keychain record cannot be written")
+            fs::rename(&staged, &record).context("the profile identity cannot be written")
         }
-        Err(error) => Err(error).context("the profile keychain record cannot be read"),
+        Err(error) => Err(error).context("the profile identity cannot be read"),
     }
 }
 

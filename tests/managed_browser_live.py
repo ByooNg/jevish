@@ -68,6 +68,22 @@ document.getElementById('veil').addEventListener('click', () => {
   document.getElementById('result').textContent = 'veil activated';
 });
 </script>"""
+SHADOW = """<!doctype html><title>Shadow fixture</title><h1>Shadow fixture</h1>
+<div id="host"></div><p id="result" role="status">nothing yet</p>
+<script>
+const outer = document.getElementById('host').attachShadow({mode:'open'});
+outer.innerHTML = '<div id="inner"></div>';
+const inner = outer.getElementById('inner').attachShadow({mode:'SHADOW_MODE'});
+inner.innerHTML = `<button id="confirm">Confirm shadow action</button>
+<div style="position:relative;display:inline-block">
+<button id="covered">Archive shadow action</button>
+<div id="veil" style="position:absolute;inset:0"></div></div>`;
+for (const [id, text] of [['confirm','shadow confirmed'],['covered','covered activated'],['veil','veil activated']]) {
+  inner.getElementById(id).addEventListener('click', event => {
+    if (event.isTrusted) document.getElementById('result').textContent = text;
+  });
+}
+</script>"""
 STATE = """<!doctype html><title>Stored state</title><h1>Stored state</h1>
 <p id="state"></p>
 <script>document.getElementById('state').textContent =
@@ -79,7 +95,9 @@ state_cookies = []
 
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = {"/form": FORM, "/state": STATE, "/pointer": POINTER}.get(self.path)
+        body = {"/form": FORM, "/state": STATE, "/pointer": POINTER,
+                "/shadow": SHADOW.replace("SHADOW_MODE", "open"),
+                "/closed-shadow": SHADOW.replace("SHADOW_MODE", "closed")}.get(self.path)
         if self.path == "/state":
             state_cookies.append(self.headers.get("Cookie", ""))
         self.send_response(200 if body else 404)
@@ -255,6 +273,18 @@ def main():
         check.row("click delivers trusted pointer down, up and click",
                   trusted.returncode == 0
                   and "confirm saw pointerdown,mousedown,pointerup,mouseup,click" in after, after[-90:])
+
+        for path in ("/shadow", "/closed-shadow"):
+            live.open(sock_a, "alpha", alpha, path)
+            covered = live.act(sock_a, "alpha", alpha, "click the Archive shadow action button", "click")
+            after = live.text(sock_a, "alpha", alpha)
+            check.row(path + ": covered shadow button is refused without activation",
+                      covered.returncode != 0 and "nothing yet" in after, after[-100:])
+            clicked = live.act(sock_a, "alpha", alpha, "click the Confirm shadow action button", "click")
+            after = live.text(sock_a, "alpha", alpha)
+            check.row(path + ": exposed shadow button receives a trusted click",
+                      clicked.returncode == 0 and "shadow confirmed" in after,
+                      clicked.stderr.strip()[-120:] + " / " + after[-100:])
 
         foreign = live.cli("browser", "snapshot", "--socket", sock_a, "--owner", "beta", "--tab-id", alpha)
         check.row("another owner cannot read a tab", "OWNER_MISMATCH" in foreign.stderr, foreign.stderr.strip())

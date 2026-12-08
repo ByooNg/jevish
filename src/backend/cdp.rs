@@ -802,7 +802,7 @@ impl CdpBackend {
         object_id: &str,
         expected: &DocumentIdentity,
     ) -> Result<NavigationCall> {
-        let point = self.call_on(object_id, "function(){this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=this.getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;const hit=document.elementFromPoint(x,y);return {x,y,hit:r.width>0&&r.height>0&&(hit===this||this.contains(hit))}}", vec![])?;
+        let point = self.call_on(object_id, "function(){this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=this.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,visible:r.width>0&&r.height>0}}", vec![])?;
         let x = point["x"]
             .as_f64()
             .filter(|x| x.is_finite())
@@ -811,15 +811,14 @@ impl CdpBackend {
             .as_f64()
             .filter(|y| y.is_finite())
             .context("STALE_TARGET: no click coordinate")?;
-        if point["hit"] != true {
+        if point["visible"] != true || !self.pointer_hit(object_id, x, y)? {
             bail!("STALE_TARGET: another element intercepts the click")
         }
         self.call(
             "Input.dispatchMouseEvent",
             json!({"type":"mouseMoved","x":x,"y":y}),
         )?;
-        let hit = self.call_on(object_id, "function(x,y){const hit=document.elementFromPoint(x,y);return hit===this||this.contains(hit)}", vec![json!(x),json!(y)])?;
-        if hit != true {
+        if !self.pointer_hit(object_id, x, y)? {
             bail!("STALE_TARGET: hover changed the click target")
         }
         check_document(&self.frame_document()?, expected)?;
@@ -834,6 +833,15 @@ impl CdpBackend {
             json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
             expected,
         )
+    }
+
+    fn pointer_hit(&mut self, object_id: &str, x: f64, y: f64) -> Result<bool> {
+        // Document hit testing retargets shadow descendants to their host.
+        // Check each root outward, including closed roots obtained from the
+        // resolved node, so both inner and outer overlays still reject a click.
+        let hit = self.call_on(object_id, "function(x,y){let node=this;while(node){const root=node.getRootNode();if(typeof root.elementFromPoint!=='function')return false;const hit=root.elementFromPoint(x,y);if(hit!==node&&!node.contains(hit))return false;if(!root.host)return root===document;node=root.host}return false}", vec![json!(x), json!(y)])?;
+        hit.as_bool()
+            .context("STALE_TARGET: hit testing returned no result")
     }
 
     fn fill(&mut self, object: &str, value: &str) -> Result<Value> {
@@ -1334,6 +1342,13 @@ mod tests {
             let request = browser_request(socket, method, Some("owned-session"));
             browser_reply(socket, &request, json!({}));
         }
+        let focus = browser_request(
+            socket,
+            "Emulation.setFocusEmulationEnabled",
+            Some("owned-session"),
+        );
+        assert_eq!(focus["params"], json!({"enabled":true}));
+        browser_reply(socket, &focus, json!({}));
     }
 
     fn browser_frame_document(socket: &mut BrowserSocket, document: &DocumentIdentity) {
